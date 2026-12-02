@@ -9,7 +9,10 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Insets;
+import android.graphics.Paint;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.CancellationSignal;
@@ -173,6 +176,54 @@ public class JackdawActivity extends NativeActivity {
         if (id == 0) return null;
         i.removeExtra(Notifier.EXTRA_MESSAGE);
         return Long.toString(id);
+    }
+
+    /* plat_open_poll: a mailto: link the app was started or brought back with, once. Apps sending with SENDTO
+     * often leave the link bare and put the fields in extras; they go onto it as RFC 6068 query fields. */
+    public String takeLink() {
+        Intent i = getIntent();
+        if (i == null || i.getData() == null || !"mailto".equalsIgnoreCase(i.getData().getScheme())) return null;
+        if (!Intent.ACTION_VIEW.equals(i.getAction()) && !Intent.ACTION_SENDTO.equals(i.getAction())) return null;
+        StringBuilder link = new StringBuilder(i.getDataString());
+        String[][] lists = {{"to", Intent.EXTRA_EMAIL}, {"cc", Intent.EXTRA_CC}, {"bcc", Intent.EXTRA_BCC}};
+        for (String[] l : lists) {
+            String[] addresses = i.getStringArrayExtra(l[1]);
+            if (addresses != null)
+                for (String a : addresses) field(link, l[0], a);
+        }
+        CharSequence subject = i.getCharSequenceExtra(Intent.EXTRA_SUBJECT);
+        CharSequence text = i.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        if (subject != null) field(link, "subject", subject.toString());
+        if (text != null) field(link, "body", text.toString());
+        i.setData(null);
+        i.setAction(null);
+        return link.toString();
+    }
+
+    private static void field(StringBuilder link, String name, String value) {
+        link.append(link.indexOf("?") < 0 ? '?' : '&').append(name).append('=').append(Uri.encode(value));
+    }
+
+    /* plat_emoji: an emoji drawn by Android's text drawing, which reads its COLRv1 emoji font, at an em of px
+     * pixels: {width, height, baseline from the top, advance, then the pixels as ARGB}; null when no font has it */
+    public int[] drawEmoji(String emoji, int px) {
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setTextSize(px);
+        if (!p.hasGlyph(emoji)) return null;
+        Paint.FontMetricsInt fm = p.getFontMetricsInt();
+        float advance = p.measureText(emoji);
+        int w = (int) Math.ceil(advance), h = fm.descent - fm.ascent;
+        if (w <= 0 || h <= 0) return null;
+        Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        new Canvas(b).drawText(emoji, 0, -fm.ascent, p);
+        int[] out = new int[4 + w * h];
+        out[0] = w;
+        out[1] = h;
+        out[2] = -fm.ascent;
+        out[3] = Math.round(advance);
+        b.getPixels(out, 4, w, 0, 0, w, h);
+        b.recycle();
+        return out;
     }
 
     private String onUi(Callable<String> job) {

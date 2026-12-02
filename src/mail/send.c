@@ -265,12 +265,12 @@ char *jd_message_build(const jd_account *from, const jd_outgoing *o, size_t *len
     jd_buf b = {0};
     *rcpts = NULL;
     *nrcpts = 0;
-    char from_line[1024];
-    snprintf(from_line, sizeof from_line, "%s <%s>", from->name && !jd_streq(from->name, from->address) ? from->name : "",
-             from->address);
+    char *from_line = jd_name_addr(jd_streq(from->name, from->address) ? NULL : from->name, from->address);
     char **self = NULL;
     int nself = 0;
-    if (address_header(&b, "From", from_line, &self, &nself, err, errlen, 1) ||
+    int bad = address_header(&b, "From", from_line, &self, &nself, err, errlen, 1);
+    free(from_line);
+    if (bad ||
         address_header(&b, "To", o->to, rcpts, nrcpts, err, errlen, 1) ||
         address_header(&b, "Cc", o->cc, rcpts, nrcpts, err, errlen, 1) ||
         address_header(&b, "Bcc", o->bcc, rcpts, nrcpts, err, errlen, o->draft)) {

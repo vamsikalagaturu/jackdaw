@@ -16,9 +16,14 @@ static const jd_fonts *role(jd_ui *ui)
     return ui->active ? ui->active : &ui->fonts;
 }
 
+static jd_face *face(jd_ui *ui, int bold)
+{
+    return bold ? role(ui)->semibold : role(ui)->regular;
+}
+
 static Font font(jd_ui *ui, int bold, float size)
 {
-    return jd_font_at(bold ? role(ui)->semibold : role(ui)->regular, size);
+    return jd_font_at(face(ui, bold), size);
 }
 
 void jd_ui_use(jd_ui *ui, const jd_fonts *r)
@@ -49,6 +54,13 @@ Rectangle jd_text_ink(jd_ui *ui, const char *s, float size, int bold)
         int n = 0, cp = GetCodepointNext(s + i, &n);
         i += n > 0 ? n : 1;
         int g = GetGlyphIndex(f, cp);
+        if (f.glyphs[g].value != cp && cp >= 0x20) {
+            /* from a fallback font: its ink taken as its advance */
+            float adv = jd_glyph_advance(face(ui, bold), size, cp);
+            x0 = fminf(x0, x), y0 = fminf(y0, 0), x1 = fmaxf(x1, x + adv), y1 = fmaxf(y1, size);
+            x += adv;
+            continue;
+        }
         Rectangle r = f.recs[g];
         float gx = x + (float)f.glyphs[g].offsetX * scale, gy = (float)f.glyphs[g].offsetY * scale;
         if (r.width > 0 && r.height > 0) {
@@ -63,7 +75,7 @@ Rectangle jd_text_ink(jd_ui *ui, const char *s, float size, int bold)
 float jd_text_width(jd_ui *ui, const char *s, float size, int bold)
 {
     size = jd_text_size(size);
-    return MeasureTextEx(font(ui, bold, size), s, size, 0).x;
+    return jd_text_measure(face(ui, bold), s, size);
 }
 
 static int utf8_prev(const char *s, int i)
@@ -88,13 +100,11 @@ void jd_text_fit(jd_ui *ui, const char *s, float x, float y, float width, float 
     }
     /* one pass over the advances: cutting a character at a time and measuring again cost a phone most of its frame */
     size = jd_text_size(size);
-    Font f = font(ui, bold, size);
-    float scale = size / (float)f.baseSize, room = width - jd_text_width(ui, "...", size, bold), w = 0;
+    float room = width - jd_text_width(ui, "...", size, bold), w = 0;
     int n = (int)strlen(s), cut = 0;
     for (int i = 0; i < n;) {
         int len;
-        int g = GetGlyphIndex(f, GetCodepointNext(s + i, &len));
-        w += (f.glyphs[g].advanceX ? (float)f.glyphs[g].advanceX : f.recs[g].width) * scale;
+        w += jd_glyph_advance(face(ui, bold), size, GetCodepointNext(s + i, &len));
         if (w > room) break;
         i += len;
         cut = i;
@@ -411,13 +421,10 @@ void jd_field_menu_draw(jd_ui *ui)
 static float span_width(jd_ui *ui, const char *s, int from, int to, float size)
 {
     size = jd_text_size(size);
-    Font f = font(ui, 0, size);
-    float scale = size / (float)f.baseSize, w = 0;
+    float w = 0;
     for (int i = from; i < to;) {
         int len;
-        int cp = GetCodepointNext(s + i, &len);
-        int g = GetGlyphIndex(f, cp);
-        w += (f.glyphs[g].advanceX ? (float)f.glyphs[g].advanceX : f.recs[g].width) * scale;
+        w += jd_glyph_advance(face(ui, 0), size, GetCodepointNext(s + i, &len));
         i += len;
     }
     return w;
@@ -438,13 +445,10 @@ int *jd_wrap(jd_ui *ui, const char *text, float width, float size, int *nlines)
             continue;
         }
         int fit = start, last_space = -1;
-        Font rf = font(ui, 0, size);
-        float w = 0, scale = jd_text_size(size) / (float)rf.baseSize;
+        float w = 0, tsize = jd_text_size(size);
         while (fit < end) {
             int clen;
-            int cp = GetCodepointNext(text + fit, &clen);
-            int g = GetGlyphIndex(rf, cp);
-            w += (rf.glyphs[g].advanceX ? (float)rf.glyphs[g].advanceX : rf.recs[g].width) * scale;
+            w += jd_glyph_advance(face(ui, 0), tsize, GetCodepointNext(text + fit, &clen));
             if (w > width && fit > start) break;
             if (text[fit] == ' ') last_space = fit;
             fit += clen;
@@ -1154,6 +1158,8 @@ int jd_popup_draw(jd_ui *ui, jd_popup *p, const jd_popup_item *items, int n)
     if (y + h > jd_screen_h() - 4) y = jd_screen_h() - h - 4;
     Rectangle box = {x, y, w, h};
     p->box = box;
+    /* the page drawn before it takes no tap meant for it (a phone's tap lands when the finger lifts, in one frame) */
+    jd_cover(box);
     DrawRectangleRounded((Rectangle){x + 3, y + 4, w, h}, 0.04f, 6, ColorAlpha(BLACK, 0.25f));
     DrawRectangleRounded(box, 0.04f, 6, JD_NORD1);
     DrawRectangleRoundedLinesEx(box, 0.04f, 6, 1, JD_NORD2);

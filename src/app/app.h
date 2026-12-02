@@ -414,6 +414,8 @@ int reader_visual(void);
 int reader_caret(void);
 /* the reader's zoom this session, on top of Settings > Message text: dir 1 in, -1 out, 0 back to 100% */
 void reader_zoom(jd_app *app, int dir);
+/* the open messages laid out again for a new message text size or zoom, as they are */
+void conv_text_resized(jd_app *app);
 int reader_zoom_percent(void);
 /* the selected list row into the preview pane, or into a new tab */
 void reader_open(jd_app *app, int in_tab);
@@ -444,7 +446,9 @@ void compose_held_flush(jd_app *app);
 void compose_held_free(jd_app *app);
 void compose_saved(jd_app *app, int64_t serial, const char *error);
 void compose_attach_paths(jd_app *app, struct jd_compose *c, char **paths, int n);
-void compose_set_to(struct jd_compose *c, const char *mailto);
+void compose_set_to(struct jd_compose *c, const char *address);
+/* a new message from a mailto: link (RFC 6068), in the current account */
+void compose_mailto(jd_app *app, const char *url);
 
 /* calendar.c: a worker per [[calendar]] account started (its secret in the keystore) and stopped */
 void calendar_start(jd_app *app);

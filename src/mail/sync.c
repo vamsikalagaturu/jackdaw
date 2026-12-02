@@ -175,54 +175,79 @@ static void on_header(void *data, jd_header *h)
     c->fresh[c->nfresh++] = id;
 }
 
-typedef struct {
-    jd_sync *s;
-    int64_t folder;
-    uint32_t uidvalidity;
-} refresh_ctx;
-
-/* a stale message's headers again, and its snippet and search text from the body already on disk */
-static void on_refresh(void *data, jd_header *h)
+/* the text of the body on disk, NULL when it is not there */
+static char *cached_text(jd_sync *s, int64_t folder, uint32_t uidvalidity, uint32_t uid)
 {
-    refresh_ctx *c = data;
-    int64_t id = jd_message_refresh(c->s->store, c->folder, h);
-    if (!id) return;
-    char *path = jd_body_path(c->s->dir, c->folder, c->uidvalidity, h->uid);
+    char *path = jd_body_path(s->dir, folder, uidvalidity, uid);
     size_t len;
-    char *raw = jd_read_file(path, &len);
-    if (raw) {
-        char *text = jd_mime_body_text(raw, len);
-        jd_message_set_body(c->s->store, id, text);
-        free(text), free(raw);
-    }
-    free(path);
+    char *raw = jd_read_file(path, &len), *text = raw ? jd_mime_body_text(raw, len) : NULL;
+    free(raw), free(path);
+    return text;
 }
 
-static void on_flags(void *data, uint32_t uid, int flags, const char *keywords, uint64_t modseq)
+/* A fetch is kept in memory and written after it, never in a transaction held across network I/O: SQLite has one
+   writer at a time (https://www.sqlite.org/wal.html), and the UI's own writes would wait on the server. */
+typedef struct {
+    jd_header *h;
+    int n;
+} kept_headers;
+
+/* the header is taken over: the IMAP layer frees what is left in it */
+static void keep_header(void *data, jd_header *h)
 {
-    fetch_ctx *c = data;
-    jd_message_set_flags(c->s->store, c->folder, uid, flags, keywords, modseq);
+    kept_headers *k = data;
+    k->h = jd_realloc(k->h, sizeof *k->h * (size_t)(k->n + 1));
+    k->h[k->n++] = *h;
+    *h = (jd_header){0};
+}
+
+static void kept_headers_free(kept_headers *k)
+{
+    for (int i = 0; i < k->n; i++) jd_header_free(&k->h[i]);
+    free(k->h);
+    *k = (kept_headers){0};
+}
+
+typedef struct {
+    uint32_t uid;
+    int flags;
+    char *keywords;
+    uint64_t modseq;
+} flag_change;
+
+typedef struct {
+    flag_change *f;
+    int n;
+} kept_flags;
+
+static void keep_flags(void *data, uint32_t uid, int flags, const char *keywords, uint64_t modseq)
+{
+    kept_flags *k = data;
+    k->f = jd_realloc(k->f, sizeof *k->f * (size_t)(k->n + 1));
+    k->f[k->n++] = (flag_change){uid, flags, jd_strdup(keywords), modseq};
 }
 
 typedef struct {
     jd_sync *s;
     int64_t folder;
     uint32_t uidvalidity;
+    uint32_t *uids;
+    char **texts;
+    int n;
 } body_ctx;
 
 static void on_body(void *data, uint32_t uid, const char *raw, size_t len)
 {
     body_ctx *c = data;
-    int64_t id = jd_message_id(c->s->store, c->folder, uid);
-    if (!id) return;
+    if (!jd_message_id(c->s->store, c->folder, uid)) return;
     char *path = jd_body_path(c->s->dir, c->folder, c->uidvalidity, uid);
     char *dir = jd_strdup(path);
     *strrchr(dir, '/') = 0;
     if (jd_mkdirs(dir) == 0 && jd_write_file(path, raw, len, 0600) == 0) {
-        char *text = jd_mime_body_text(raw, len);
-        jd_message_set_body(c->s->store, id, text);
-        free(text);
-        emit(c->s, JD_EV_BODY, NULL, NULL, id, 0);
+        c->uids = jd_realloc(c->uids, sizeof *c->uids * (size_t)(c->n + 1));
+        c->texts = jd_realloc(c->texts, sizeof *c->texts * (size_t)(c->n + 1));
+        c->uids[c->n] = uid;
+        c->texts[c->n++] = jd_mime_body_text(raw, len);
     }
     free(dir), free(path);
 }
@@ -230,7 +255,7 @@ static void on_body(void *data, uint32_t uid, const char *raw, size_t len)
 /* what, when set, goes to the status line with how far it is */
 static int fetch_bodies(jd_sync *s, int64_t folder, uint32_t uidvalidity, const uint32_t *uids, int n, const char *what)
 {
-    body_ctx c = {s, folder, uidvalidity};
+    body_ctx c = {s, folder, uidvalidity, NULL, NULL, 0};
     for (int i = 0; i < n && !quitting(s); i += BODY_BATCH) {
         int k = n - i < BODY_BATCH ? n - i : BODY_BATCH;
         if (what) {
@@ -238,11 +263,25 @@ static int fetch_bodies(jd_sync *s, int64_t folder, uint32_t uidvalidity, const 
             status(s, "%s", line);
             free(line);
         }
-        jd_store_begin(s->store);
+        c.n = 0;
         int r = jd_imap_fetch_bodies(s->imap, uids + i, k, on_body, &c);
+        int64_t *ids = jd_alloc(sizeof *ids * (size_t)(c.n + 1));
+        jd_store_begin(s->store);
+        for (int j = 0; j < c.n; j++) {
+            ids[j] = jd_message_id(s->store, folder, c.uids[j]);
+            if (ids[j]) jd_message_set_body(s->store, ids[j], c.texts[j]);
+            free(c.texts[j]);
+        }
         jd_store_commit(s->store);
-        if (r != JD_IMAP_OK) return r;
+        for (int j = 0; j < c.n; j++)
+            if (ids[j]) emit(s, JD_EV_BODY, NULL, NULL, ids[j], 0);
+        free(ids);
+        if (r != JD_IMAP_OK) {
+            free(c.uids), free(c.texts);
+            return r;
+        }
     }
+    free(c.uids), free(c.texts);
     return JD_IMAP_OK;
 }
 
@@ -359,6 +398,29 @@ static int prefetch(jd_sync *s, int64_t folder, const char *name, const jd_selec
     return r;
 }
 
+/* New mail about to be notified, in any folder: its body now, for the notification's preview and so that a tap
+   opens it without a download. prefetch_days 0 (bodies only when opened) is kept. */
+static int fetch_fresh(jd_sync *s, int64_t folder, uint32_t uidvalidity, const int64_t *ids, int n)
+{
+    if (!s->prefetch_days) return JD_IMAP_OK;
+    uint32_t *want = jd_alloc(sizeof *want * (size_t)n);
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t at, size;
+        char *name = NULL;
+        uint32_t uid;
+        if (jd_message_locate(s->store, ids[i], &at, &name, &uid, &size) == 0 && at == folder && size <= PREFETCH_MAX_SIZE) {
+            char *path = jd_body_path(s->dir, folder, uidvalidity, uid);
+            if (access(path, F_OK) != 0) want[k++] = uid;
+            free(path);
+        }
+        free(name);
+    }
+    int r = k ? fetch_bodies(s, folder, uidvalidity, want, k, NULL) : JD_IMAP_OK;
+    free(want);
+    return r;
+}
+
 static int sync_folder(jd_sync *s, int64_t folder, const char *name)
 {
     jd_selected sel;
@@ -402,10 +464,13 @@ static int sync_folder(jd_sync *s, int64_t folder, const char *name)
             if (!contains(local, nl, server[i])) fresh[nnew++] = server[i];
         for (int i = 0; i < nnew && r == JD_IMAP_OK && !quitting(s); i += HEADER_BATCH) {
             int k = nnew - i < HEADER_BATCH ? nnew - i : HEADER_BATCH;
+            kept_headers got = {0};
+            r = jd_imap_fetch_headers(s->imap, fresh + i, k, keep_header, &got);
             jd_store_begin(s->store);
-            r = jd_imap_fetch_headers(s->imap, fresh + i, k, on_header, &c);
+            for (int j = 0; j < got.n; j++) on_header(&c, &got.h[j]);
             jd_threads_refresh(s->store, folder);
             jd_store_commit(s->store);
+            kept_headers_free(&got);
             emit(s, JD_EV_CHANGED, NULL, NULL, folder, 0);
         }
         if (!nnew) emit(s, JD_EV_CHANGED, NULL, NULL, folder, 0);
@@ -415,12 +480,21 @@ static int sync_folder(jd_sync *s, int64_t folder, const char *name)
         status(s, "Refreshing %s", name);
         int nl;
         uint32_t *local = jd_folder_uids(s->store, folder, &nl);
-        refresh_ctx rc = {s, folder, sel.uidvalidity};
         for (int i = 0; i < nl && r == JD_IMAP_OK && !quitting(s); i += HEADER_BATCH) {
             int k = nl - i < HEADER_BATCH ? nl - i : HEADER_BATCH;
+            kept_headers got = {0};
+            r = jd_imap_fetch_headers(s->imap, local + i, k, keep_header, &got);
+            char **texts = jd_alloc(sizeof *texts * (size_t)(got.n + 1));
+            for (int j = 0; j < got.n; j++) texts[j] = cached_text(s, folder, sel.uidvalidity, got.h[j].uid);
             jd_store_begin(s->store);
-            r = jd_imap_fetch_headers(s->imap, local + i, k, on_refresh, &rc);
+            for (int j = 0; j < got.n; j++) {
+                int64_t id = jd_message_refresh(s->store, folder, &got.h[j]);
+                if (id && texts[j]) jd_message_set_body(s->store, id, texts[j]);
+                free(texts[j]);
+            }
             jd_store_commit(s->store);
+            free(texts);
+            kept_headers_free(&got);
             emit(s, JD_EV_CHANGED, NULL, NULL, folder, 0);
         }
         if (r == JD_IMAP_OK && !quitting(s)) {
@@ -433,30 +507,38 @@ static int sync_folder(jd_sync *s, int64_t folder, const char *name)
     if (r == JD_IMAP_OK && !quitting(s) && jd_folder_texts_stale(s->store, folder)) {
         int nm;
         uint32_t *uids = jd_folder_cached(s->store, folder, &nm);
-        jd_store_begin(s->store);
-        for (int i = 0; i < nm; i++) {
-            char *path = jd_body_path(s->dir, folder, sel.uidvalidity, uids[i]);
-            size_t len;
-            char *raw = jd_read_file(path, &len);
-            int64_t id = raw ? jd_message_id(s->store, folder, uids[i]) : 0;
-            if (id) {
-                char *text = jd_mime_body_text(raw, len);
-                jd_message_set_body(s->store, id, text);
-                free(text);
+        char *texts[HEADER_BATCH];
+        for (int i = 0; i < nm && !quitting(s); i += HEADER_BATCH) {
+            int k = nm - i < HEADER_BATCH ? nm - i : HEADER_BATCH;
+            for (int j = 0; j < k; j++) texts[j] = cached_text(s, folder, sel.uidvalidity, uids[i + j]);
+            jd_store_begin(s->store);
+            for (int j = 0; j < k; j++) {
+                int64_t id = texts[j] ? jd_message_id(s->store, folder, uids[i + j]) : 0;
+                if (id) jd_message_set_body(s->store, id, texts[j]);
+                free(texts[j]);
             }
-            free(raw), free(path);
+            jd_store_commit(s->store);
         }
-        jd_folder_texts_done(s->store, folder);
-        jd_store_commit(s->store);
+        if (!quitting(s)) {
+            jd_store_begin(s->store);
+            jd_folder_texts_done(s->store, folder);
+            jd_store_commit(s->store);
+        }
         if (nm) emit(s, JD_EV_CHANGED, NULL, NULL, folder, 0);
         free(uids);
     }
     int flags_unchanged = jd_imap_condstore(s->imap) && st.highestmodseq && sel.highestmodseq == st.highestmodseq;
     if (r == JD_IMAP_OK && !flags_unchanged && st.uidvalidity) {
+        kept_flags got = {0};
+        r = jd_imap_fetch_flags(s->imap, jd_imap_condstore(s->imap) ? st.highestmodseq : 0, keep_flags, &got);
         jd_store_begin(s->store);
-        r = jd_imap_fetch_flags(s->imap, jd_imap_condstore(s->imap) ? st.highestmodseq : 0, on_flags, &c);
+        for (int j = 0; j < got.n; j++) {
+            jd_message_set_flags(s->store, folder, got.f[j].uid, got.f[j].flags, got.f[j].keywords, got.f[j].modseq);
+            free(got.f[j].keywords);
+        }
         jd_threads_refresh(s->store, folder);
         jd_store_commit(s->store);
+        free(got.f);
         emit(s, JD_EV_CHANGED, NULL, NULL, folder, 0);
     }
     if (r == JD_IMAP_OK && !quitting(s)) {
@@ -467,7 +549,10 @@ static int sync_folder(jd_sync *s, int64_t folder, const char *name)
     if (r == JD_IMAP_OK && c.is_inbox) r = prefetch(s, folder, name, &sel);
     /* rules run on mail that arrived since the folder was last synced, not on a new account's whole Inbox */
     if (c.nfresh && st.uidvalidity && c.is_inbox) apply_rules(s, folder, c.fresh, c.nfresh);
-    if (c.nfresh && s->first_sync_done) notify_fresh(s, folder, c.fresh, c.nfresh);
+    if (c.nfresh && s->first_sync_done) {
+        if (r == JD_IMAP_OK && !quitting(s)) r = fetch_fresh(s, folder, sel.uidvalidity, c.fresh, c.nfresh);
+        notify_fresh(s, folder, c.fresh, c.nfresh);
+    }
     free(c.fresh);
     return r;
 }

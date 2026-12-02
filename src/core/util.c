@@ -60,6 +60,18 @@ int jd_streq(const char *a, const char *b)
     return a && b && strcmp(a, b) == 0;
 }
 
+char *jd_name_addr(const char *name, const char *addr)
+{
+    if (!addr) addr = "";
+    if (!name || !name[0]) return jd_strdup(addr);
+    if (!strpbrk(name, "()<>[]:;@\\,.\"")) return jd_printf("%s <%s>", name, addr);
+    jd_buf b = {0};
+    jd_buf_adds(&b, "\"");
+    for (const char *p = name; *p; p++) jd_buf_addf(&b, "%s%c", *p == '"' || *p == '\\' ? "\\" : "", *p);
+    jd_buf_addf(&b, "\" <%s>", addr);
+    return b.s;
+}
+
 int jd_url_end(const char *t, int i)
 {
     int n = !strncasecmp(t + i, "https://", 8) ? 8 : !strncasecmp(t + i, "http://", 7) || !strncasecmp(t + i, "mailto:", 7) ? 7 : 0;

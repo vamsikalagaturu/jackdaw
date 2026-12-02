@@ -13,6 +13,8 @@ typedef struct jd_html jd_html;
 
 /* size: the text size mail without its own font sizes gets */
 jd_html *jd_html_new(const char *html, const jd_fonts *fonts, float size);
+/* a new such size, taken at the next jd_html_layout: the mail stays loaded, only its layout is made again */
+void jd_html_set_size(jd_html *h, float size);
 /* an image for src (a "cid:<content id>" the mail carries, or a fetched remote URL); layout again after it */
 void jd_html_add_image(jd_html *h, const char *src, const char *data, size_t len);
 /* the http(s) images the mail refers to, none of which are fetched by jackdaw unless asked */

@@ -1,6 +1,7 @@
 #ifndef __ANDROID__
 #include <fontconfig/fontconfig.h>
 #endif
+#include <fcntl.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -8,10 +9,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "theme.h"
+#include "platform.h"
 #include "rlgl.h"
+
+/* raylib's copy of stb_truetype is static to it; its directory is not on the include path, where its Windows
+   dirent.h would stand in for the system's */
+#define STBTT_STATIC
+#define STB_TRUETYPE_IMPLEMENTATION
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include "../../thirdparty/raylib/src/external/stb_truetype.h"
+#pragma GCC diagnostic pop
 
 extern const unsigned char jd_font_regular[], jd_font_semibold[];
 extern const int jd_font_regular_size, jd_font_semibold_size;
@@ -76,7 +91,10 @@ struct jd_face {
     unsigned char *data; /* the font file; NULL for the built-in Inter, whose bytes are embedded */
     const unsigned char *bytes;
     int len;
+    size_t mapped; /* a fallback's file, mmap()ed: its length */
     char ext[8];
+    int asc, desc, upem; /* hhea ascender and descender, head unitsPerEm; upem 0 until read */
+    int color;           /* color bitmaps (CBDT), no outlines */
     struct {
         int px;
         Font font;
@@ -84,70 +102,204 @@ struct jd_face {
     int nsizes;
 };
 
+/* ---- the font file's own tables (OpenType: https://learn.microsoft.com/typography/opentype/spec/) ---- */
+
+static unsigned be16(const unsigned char *p) { return (unsigned)p[0] << 8 | p[1]; }
+static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+/* a table of the font, or of a collection's (TTC) first font, which is the one raylib reads */
+static const unsigned char *sfnt_table(const jd_face *f, const char *tag, size_t *tlen)
+{
+    const unsigned char *d = f->bytes;
+    size_t len = (size_t)f->len, base = 0;
+    if (len >= 16 && !memcmp(d, "ttcf", 4)) base = be32(d + 12);
+    if (base + 12 > len) return NULL;
+    unsigned n = be16(d + base + 4);
+    for (unsigned i = 0; i < n && base + 12 + 16 * (i + 1) <= len; i++) {
+        const unsigned char *r = d + base + 12 + 16 * i;
+        if (memcmp(r, tag, 4) != 0) continue;
+        size_t off = be32(r + 8), l = be32(r + 12);
+        if (off > len || l > len - off) return NULL;
+        *tlen = l;
+        return d + off;
+    }
+    return NULL;
+}
+
+static int sfnt_has(const jd_face *f, const char *tag)
+{
+    size_t n;
+    return sfnt_table(f, tag, &n) != NULL;
+}
+
+/* the glyph cmap gives cp (format 12, else 4, of a Unicode subtable); 0 when the font has none */
+static int sfnt_glyph(const jd_face *f, int cp)
+{
+    size_t n;
+    const unsigned char *t = sfnt_table(f, "cmap", &n), *best = NULL;
+    if (!t || n < 4) return 0;
+    const unsigned char *end = t + n;
+    unsigned fmt = 0;
+    for (unsigned i = 0, subs = be16(t + 2); i < subs && 4 + 8 * (i + 1) <= n; i++) {
+        const unsigned char *e = t + 4 + 8 * i;
+        unsigned plat = be16(e), enc = be16(e + 2);
+        uint32_t off = be32(e + 4);
+        if (!(plat == 0 || (plat == 3 && (enc == 1 || enc == 10))) || off + 4 > n) continue;
+        unsigned f2 = be16(t + off);
+        if (f2 == 12 || (f2 == 4 && fmt != 12)) best = t + off, fmt = f2;
+    }
+    if (fmt == 12 && best + 16 <= end) {
+        uint32_t lo = 0, hi = be32(best + 12);
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            const unsigned char *g = best + 16 + 12 * (size_t)mid;
+            if (g + 12 > end) return 0;
+            if ((uint32_t)cp < be32(g)) hi = mid;
+            else if ((uint32_t)cp > be32(g + 4)) lo = mid + 1;
+            else return (int)(be32(g + 8) + (uint32_t)cp - be32(g));
+        }
+    } else if (fmt == 4 && cp <= 0xffff && best + 14 <= end) {
+        unsigned segs2 = be16(best + 6);
+        const unsigned char *ends = best + 14, *starts = ends + segs2 + 2, *deltas = starts + segs2, *offs = deltas + segs2;
+        if (offs + segs2 > end) return 0;
+        for (unsigned i = 0; i < segs2; i += 2) {
+            if ((unsigned)cp > be16(ends + i)) continue;
+            unsigned start = be16(starts + i), delta = be16(deltas + i), ro = be16(offs + i);
+            if ((unsigned)cp < start) return 0;
+            if (!ro) return (int)((cp + delta) & 0xffff);
+            const unsigned char *gp = offs + i + ro + 2 * ((unsigned)cp - start);
+            if (gp + 2 > end) return 0;
+            unsigned g = be16(gp);
+            return g ? (int)((g + delta) & 0xffff) : 0;
+        }
+    }
+    return 0;
+}
+
+/* the vertical metrics stb_truetype (and so raylib) sizes glyphs by: a pixel size is ascender - descender */
+static void face_metrics(jd_face *f)
+{
+    if (f->upem) return;
+    size_t n;
+    const unsigned char *hhea = sfnt_table(f, "hhea", &n);
+    if (hhea && n >= 8) f->asc = (int16_t)be16(hhea + 4), f->desc = (int16_t)be16(hhea + 6);
+    const unsigned char *head = sfnt_table(f, "head", &n);
+    f->upem = head && n >= 20 ? (int)be16(head + 18) : 0;
+    if (f->upem <= 0) f->upem = 1000;
+    if (f->asc - f->desc <= 0) f->asc = f->upem * 4 / 5, f->desc = -f->upem / 5;
+}
+
+/* where raylib puts the baseline, from the line's top, in a face rasterised at px */
+static int baseline_px(jd_face *f, int px)
+{
+    face_metrics(f);
+    return (int)((float)f->asc * (float)px / (float)(f->asc - f->desc));
+}
+
+/* the pixel size giving fb the em that base has at px: text in two fonts reads as one size */
+static int matched_px(jd_face *base, jd_face *fb, int px)
+{
+    face_metrics(base), face_metrics(fb);
+    float em = (float)px * (float)base->upem / (float)(base->asc - base->desc);
+    int p = (int)(em * (float)(fb->asc - fb->desc) / (float)fb->upem + 0.5f);
+    return p < 4 ? 4 : p > 400 ? 400 : p;
+}
+
+/* A fallback's glyph at px as raylib's LoadFontData makes one (offsetY from the line's top), with stb_truetype
+   itself: LoadFontData reads only a file's first font from offset 0, which a collection (TTC) does not start at. */
+static unsigned char *stb_glyph(jd_face *f, int px, int cp, int *w, int *h, int *ox, int *oy, int *adv)
+{
+    stbtt_fontinfo info;
+    int at = stbtt_GetFontOffsetForIndex(f->bytes, 0);
+    if (at < 0 || !stbtt_InitFont(&info, f->bytes, at)) return NULL;
+    float scale = stbtt_ScaleForPixelHeight(&info, (float)px);
+    int ascent, descent, gap, advance;
+    stbtt_GetFontVMetrics(&info, &ascent, &descent, &gap);
+    stbtt_GetCodepointHMetrics(&info, cp, &advance, NULL);
+    *adv = (int)((float)advance * scale);
+    unsigned char *bitmap = stbtt_GetCodepointBitmap(&info, scale, scale, cp, w, h, ox, oy);
+    *oy += (int)((float)ascent * scale);
+    return bitmap;
+}
+
 /* Sizes, widths and positions come from the font rasterised without the magnification, so text stays where it was
    laid out; a magnification only draws each glyph rasterised for it, at those same places. */
 static float text_zoom = 1, text_magnify = 1;
 
 void jd_text_zoom(float zoom) { text_zoom = zoom > 0 ? zoom : 1; }
 
-/* The magnifier's glyphs, rasterised one at a time as they are first drawn, into one atlas dropped when the
-   magnification ends: a whole font per zoom step took up to 16 ms to build and stayed in memory. */
-enum { ATLAS_W = 4096, ATLAS_H = 2048, SLOTS = 1 << 13 };
-static struct zglyph {
+/* Glyphs rasterised one at a time as they are first drawn, into an atlas: the magnifier's (dropped when the
+   magnification ends: a whole font per zoom step took up to 16 ms to build and stayed in memory), and the
+   fallback fonts' (what the reading font lacks, kept). */
+enum { SLOTS = 1 << 13 };
+struct zglyph {
     jd_face *face;
     int px, cp;
     Rectangle rec; /* in the atlas, with a clear texel around the ink so bilinear sampling does not bleed */
-    float ox, oy;
-} *slots;
-static int nslots, shelf_x, shelf_y, shelf_h;
-static Texture2D atlas;
+    float ox, oy, adv;
+};
+typedef struct {
+    int w, h;
+    struct zglyph *slots;
+    int nslots, shelf_x, shelf_y, shelf_h;
+    Texture2D atlas;
+} glyph_atlas;
+static glyph_atlas zoomed = {.w = 4096, .h = 2048}, fallen = {.w = 1024, .h = 1024};
 
-static void zoom_glyphs_clear(void)
+static void atlas_clear(glyph_atlas *a)
 {
     rlDrawRenderBatchActive(); /* what is queued still samples the atlas as it was */
-    memset(slots, 0, sizeof *slots * SLOTS);
-    nslots = shelf_x = shelf_y = shelf_h = 0;
+    memset(a->slots, 0, sizeof *a->slots * SLOTS);
+    a->nslots = a->shelf_x = a->shelf_y = a->shelf_h = 0;
 }
 
-static void zoom_glyphs_drop(void)
+static void atlas_drop(glyph_atlas *a)
 {
     rlDrawRenderBatchActive();
-    if (atlas.id) UnloadTexture(atlas);
-    atlas = (Texture2D){0};
-    free(slots);
-    slots = NULL;
-    nslots = shelf_x = shelf_y = shelf_h = 0;
+    if (a->atlas.id) UnloadTexture(a->atlas);
+    a->atlas = (Texture2D){0};
+    free(a->slots);
+    a->slots = NULL;
+    a->nslots = a->shelf_x = a->shelf_y = a->shelf_h = 0;
 }
 
-static struct zglyph *slot_of(jd_face *f, int px, int cp)
+static struct zglyph *slot_of(glyph_atlas *a, jd_face *f, int px, int cp)
 {
     unsigned h = (unsigned)((uintptr_t)f >> 4) * 2654435761u ^ (unsigned)px * 40503u ^ (unsigned)cp * 2246822519u;
     unsigned i = h & (SLOTS - 1);
-    while (slots[i].face && !(slots[i].face == f && slots[i].px == px && slots[i].cp == cp)) i = (i + 1) & (SLOTS - 1);
-    return &slots[i];
+    while (a->slots[i].face && !(a->slots[i].face == f && a->slots[i].px == px && a->slots[i].cp == cp))
+        i = (i + 1) & (SLOTS - 1);
+    return &a->slots[i];
 }
 
-static const struct zglyph *zoom_glyph(jd_face *f, int px, int cp)
+static const struct zglyph *atlas_glyph(glyph_atlas *a, jd_face *f, int px, int cp)
 {
-    if (!slots) {
-        slots = calloc(SLOTS, sizeof *slots);
-        Image im = {calloc(ATLAS_W * ATLAS_H, 2), ATLAS_W, ATLAS_H, 1, PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA};
-        atlas = LoadTextureFromImage(im);
+    if (!a->slots) {
+        a->slots = calloc(SLOTS, sizeof *a->slots);
+        Image im = {calloc((size_t)a->w * (size_t)a->h, 2), a->w, a->h, 1, PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA};
+        a->atlas = LoadTextureFromImage(im);
         free(im.data);
-        SetTextureFilter(atlas, TEXTURE_FILTER_BILINEAR);
+        SetTextureFilter(a->atlas, TEXTURE_FILTER_BILINEAR);
     }
-    struct zglyph *z = slot_of(f, px, cp);
+    struct zglyph *z = slot_of(a, f, px, cp);
     if (z->face) return z;
-    if (nslots > SLOTS * 3 / 4) zoom_glyphs_clear();
+    if (a->nslots > SLOTS * 3 / 4) atlas_clear(a);
     struct zglyph g = {.face = f, .px = px, .cp = cp};
     int got = 0;
-    GlyphInfo *info = LoadFontData(f->bytes, f->len, px, &cp, 1, FONT_DEFAULT, &got);
+    GlyphInfo *info = NULL, one = {0};
+    if (f->mapped) {
+        one.image.data = stb_glyph(f, px, cp, &one.image.width, &one.image.height, &one.offsetX, &one.offsetY, &one.advanceX);
+        info = &one, got = 1;
+    } else {
+        info = LoadFontData(f->bytes, f->len, px, &cp, 1, FONT_DEFAULT, &got);
+    }
     if (info && got == 1) {
         Image im = info->image;
         int w = im.width + 2, h = im.height + 2;
-        if (im.data && im.width > 0 && im.height > 0 && w <= ATLAS_W && h <= ATLAS_H) {
-            if (shelf_x + w > ATLAS_W) shelf_y += shelf_h, shelf_x = shelf_h = 0;
-            if (shelf_y + h > ATLAS_H) zoom_glyphs_clear();
+        g.adv = (float)info->advanceX;
+        if (im.data && im.width > 0 && im.height > 0 && w <= a->w && h <= a->h) {
+            if (a->shelf_x + w > a->w) a->shelf_y += a->shelf_h, a->shelf_x = a->shelf_h = 0;
+            if (a->shelf_y + h > a->h) atlas_clear(a);
             unsigned char *texels = calloc((size_t)(w * h), 2);
             const unsigned char *ink = im.data;
             for (int y = 0; y < im.height; y++)
@@ -155,25 +307,137 @@ static const struct zglyph *zoom_glyph(jd_face *f, int px, int cp)
                     unsigned char *p = texels + ((y + 1) * w + x + 1) * 2;
                     p[0] = 255, p[1] = ink[y * im.width + x];
                 }
-            g.rec = (Rectangle){(float)shelf_x, (float)shelf_y, (float)w, (float)h};
-            UpdateTextureRec(atlas, g.rec, texels);
+            g.rec = (Rectangle){(float)a->shelf_x, (float)a->shelf_y, (float)w, (float)h};
+            UpdateTextureRec(a->atlas, g.rec, texels);
             free(texels);
-            shelf_x += w;
-            if (h > shelf_h) shelf_h = h;
+            a->shelf_x += w;
+            if (h > a->shelf_h) a->shelf_h = h;
             g.ox = (float)info->offsetX - 1, g.oy = (float)info->offsetY - 1;
         }
     }
-    if (info) UnloadFontData(info, got);
-    z = slot_of(f, px, cp);
+    if (info == &one) stbtt_FreeBitmap(one.image.data, NULL);
+    else if (info) UnloadFontData(info, got);
+    z = slot_of(a, f, px, cp);
     *z = g;
-    nslots++;
+    a->nslots++;
     return z;
 }
 
 void jd_text_magnify(float m)
 {
     text_magnify = m > 1 ? m : 1;
-    if (text_magnify == 1) zoom_glyphs_drop();
+    if (text_magnify == 1) atlas_drop(&zoomed);
+}
+
+/* ---- color emoji: the PNG images of a CBDT/CBLC font (Noto Color Emoji), which stb_truetype cannot draw ---- */
+
+typedef struct {
+    const unsigned char *png;
+    uint32_t png_len;
+    int ppem, w, h, bx, by, adv; /* in the strike's pixels; bx, by from the pen and the baseline to the top left */
+} bitmap_glyph;
+
+static int cbdt_glyph(const jd_face *f, int gid, bitmap_glyph *b)
+{
+    size_t ln, dn;
+    const unsigned char *c = sfnt_table(f, "CBLC", &ln), *d = sfnt_table(f, "CBDT", &dn);
+    if (!c || !d || ln < 8) return 0;
+    const unsigned char *strike = NULL;
+    for (uint32_t i = 0, n = be32(c + 4); i < n && 8 + 48 * (size_t)(i + 1) <= ln; i++) {
+        const unsigned char *r = c + 8 + 48 * i;
+        if ((unsigned)gid >= be16(r + 40) && (unsigned)gid <= be16(r + 42) && (!strike || r[45] > strike[45])) strike = r;
+    }
+    if (!strike) return 0;
+    uint32_t arr = be32(strike), nsub = be32(strike + 8);
+    for (uint32_t j = 0; j < nsub && (size_t)arr + 8 * (j + 1) <= ln; j++) {
+        const unsigned char *e = c + arr + 8 * j;
+        unsigned first = be16(e), last = be16(e + 2);
+        if ((unsigned)gid < first || (unsigned)gid > last) continue;
+        size_t hoff = (size_t)arr + be32(e + 4);
+        if (hoff + 20 > ln) return 0;
+        const unsigned char *h = c + hoff;
+        unsigned ifmt = be16(h), imgfmt = be16(h + 2), k = (unsigned)gid - first;
+        uint32_t img = be32(h + 4), o0, o1;
+        const unsigned char *big = NULL;
+        if (ifmt == 1 && hoff + 8 + 4 * (size_t)(k + 2) <= ln) o0 = be32(h + 8 + 4 * k), o1 = be32(h + 12 + 4 * k);
+        else if (ifmt == 3 && hoff + 8 + 2 * (size_t)(k + 2) <= ln) o0 = be16(h + 8 + 2 * k), o1 = be16(h + 10 + 2 * k);
+        else if (ifmt == 2) o0 = be32(h + 8) * k, o1 = o0 + be32(h + 8), big = h + 12;
+        else return 0;
+        if (o1 <= o0 || (size_t)img + o1 > dn) return 0;
+        const unsigned char *g = d + img + o0;
+        size_t glen = o1 - o0, at;
+        if (imgfmt == 17 && glen >= 9) {
+            b->h = g[0], b->w = g[1], b->bx = (int8_t)g[2], b->by = (int8_t)g[3], b->adv = g[4], at = 5;
+        } else if (imgfmt == 18 && glen >= 12) {
+            b->h = g[0], b->w = g[1], b->bx = (int8_t)g[2], b->by = (int8_t)g[3], b->adv = g[4], at = 8;
+        } else if (imgfmt == 19 && big && glen >= 4) {
+            b->h = big[0], b->w = big[1], b->bx = (int8_t)big[2], b->by = (int8_t)big[3], b->adv = big[4], at = 0;
+        } else {
+            return 0;
+        }
+        b->png_len = be32(g + at);
+        b->png = g + at + 4;
+        b->ppem = strike[45];
+        return b->png_len && at + 4 + b->png_len <= glen && b->ppem > 0;
+    }
+    return 0;
+}
+
+/* an emoji's image at a pixel height, made once: a strike's 128 pixels drawn at 20 would alias */
+static struct emoji {
+    jd_face *face;
+    int cp, px;
+    Texture2D tex;
+    int baseline, advance; /* the system's (plat_emoji) */
+} emojis[256];
+static int nemojis;
+
+static void emojis_room(void)
+{
+    if (nemojis < (int)(sizeof emojis / sizeof *emojis)) return;
+    rlDrawRenderBatchActive();
+    for (int i = 0; i < nemojis; i++) UnloadTexture(emojis[i].tex);
+    nemojis = 0;
+}
+
+/* Android 15's emoji font is COLRv1 (layered outlines and gradients), which only the system draws: the face standing
+   for it, and its emoji at an em of px pixels */
+static jd_face system_emoji = {.color = 2};
+
+static const struct emoji *system_emoji_at(int cp, int px)
+{
+    for (int i = 0; i < nemojis; i++)
+        if (emojis[i].face == &system_emoji && emojis[i].cp == cp && emojis[i].px == px) return &emojis[i];
+    emojis_room();
+    struct emoji e = {&system_emoji, cp, px, {0}, 0, 0};
+    int w, h;
+    unsigned char *rgba = plat_emoji(cp, px, &w, &h, &e.baseline, &e.advance);
+    if (rgba) {
+        Image im = {rgba, w, h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+        e.tex = LoadTextureFromImage(im);
+        SetTextureFilter(e.tex, TEXTURE_FILTER_BILINEAR);
+        free(rgba);
+    }
+    emojis[nemojis] = e;
+    return &emojis[nemojis++];
+}
+
+static Texture2D emoji_texture(jd_face *f, int cp, const bitmap_glyph *b, int w, int h)
+{
+    for (int i = 0; i < nemojis; i++)
+        if (emojis[i].face == f && emojis[i].cp == cp && emojis[i].px == h) return emojis[i].tex;
+    emojis_room();
+    Image im = LoadImageFromMemory(".png", b->png, (int)b->png_len);
+    Texture2D tex = {0};
+    if (im.data) {
+        ImageFormat(&im, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        ImageResize(&im, w < 1 ? 1 : w, h < 1 ? 1 : h);
+        tex = LoadTextureFromImage(im);
+        SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+        UnloadImage(im);
+    }
+    emojis[nemojis++] = (struct emoji){f, cp, h, tex, 0, 0};
+    return tex;
 }
 
 float jd_text_density(void)
@@ -213,36 +477,6 @@ static Font at_px(jd_face *f, int px)
 Font jd_font_at(jd_face *f, float size)
 {
     return at_px(f, (int)(size * jd_text_density() + 0.5f));
-}
-
-void jd_text_draw(jd_face *f, const char *s, Vector2 at, float size, Color c)
-{
-    Font base = jd_font_at(f, size);
-    if (text_magnify == 1) {
-        DrawTextEx(base, s, at, size, 0, c);
-        return;
-    }
-    int px = (int)(size * jd_text_density() * text_magnify + 0.5f);
-    float scale = size / (float)base.baseSize, zs = size / (float)px, x = 0, y = 0;
-    for (int i = 0; s[i];) {
-        int n = 0, cp = GetCodepointNext(s + i, &n);
-        i += n > 0 ? n : 1;
-        if (cp == '\n') {
-            y += size + 2; /* raylib's default line spacing, as DrawTextEx */
-            x = 0;
-            continue;
-        }
-        int g = GetGlyphIndex(base, cp);
-        /* the base font's glyph, which may be its stand-in for what it lacks or blank for an invisible character */
-        if (cp != ' ' && cp != '\t' && base.recs[g].width > 0) {
-            const struct zglyph *z = zoom_glyph(f, px, base.glyphs[g].value);
-            if (z->rec.width > 0)
-                DrawTexturePro(atlas, z->rec,
-                               (Rectangle){at.x + x + z->ox * zs, at.y + y + z->oy * zs, z->rec.width * zs, z->rec.height * zs},
-                               (Vector2){0}, 0, c);
-        }
-        x +=(base.glyphs[g].advanceX ? (float)base.glyphs[g].advanceX : base.recs[g].width) * scale;
-    }
 }
 
 void jd_face_free(jd_face *f)
@@ -518,3 +752,323 @@ char **jd_font_families(int mono, int *n)
     return out;
 }
 #endif
+
+/* ---- fallback: a system font for what the reading font lacks (emoji, CJK, other scripts), as browsers do ---- */
+
+/* fonts opened for fallback, mapped and kept; a NULL face is a file that cannot serve (no outlines raylib draws) */
+static struct {
+    char *path;
+    jd_face *face;
+} *fallbacks;
+static int nfallbacks;
+
+static jd_face *open_fallback(const char *path)
+{
+    for (int i = 0; i < nfallbacks; i++)
+        if (!strcmp(fallbacks[i].path, path)) return fallbacks[i].face;
+    jd_face *f = NULL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 12 && st.st_size < INT32_MAX) {
+        void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (p != MAP_FAILED) {
+            f = calloc(1, sizeof *f);
+            f->bytes = p, f->len = (int)st.st_size, f->mapped = (size_t)st.st_size;
+            strcpy(f->ext, ".ttf");
+            f->color = sfnt_has(f, "CBDT") && sfnt_has(f, "CBLC");
+            /* stb_truetype draws TrueType and CFF outlines, not CFF2 */
+            if (!f->color && !sfnt_has(f, "glyf") && !sfnt_has(f, "CFF ")) {
+                munmap(p, f->mapped);
+                free(f);
+                f = NULL;
+            }
+        }
+    }
+    if (fd >= 0) close(fd);
+    fallbacks = realloc(fallbacks, sizeof *fallbacks * (size_t)(nfallbacks + 1));
+    fallbacks[nfallbacks].path = strdup(path);
+    fallbacks[nfallbacks++].face = f;
+    return f;
+}
+
+/* the blocks of emoji drawn as pictures by default (Emoji_Presentation), wanted in color */
+static int emoji_cp(int cp)
+{
+    return cp >= 0x1f000 && cp <= 0x1faff;
+}
+
+/* an open fallback with cp: color ones only (want 1), outline ones only (0), either (-1) */
+static jd_face *open_with(int cp, int want)
+{
+    for (int i = 0; i < nfallbacks; i++) {
+        jd_face *f = fallbacks[i].face;
+        if (f && (want < 0 || f->color == want) && sfnt_glyph(f, cp)) return f;
+    }
+    return NULL;
+}
+
+static int font_file(const char *path)
+{
+    const char *ext = strrchr(path, '.');
+    return ext && (!strcasecmp(ext, ".ttf") || !strcasecmp(ext, ".otf") || !strcasecmp(ext, ".ttc"));
+}
+
+#ifdef __ANDROID__
+/* Every font of /system/fonts opened once, the plain styles first: Android lists no fallback order an app reads. */
+static int style_rank(const char *name)
+{
+    static const char *const styles[] = {"Bold", "Italic", "Light", "Thin", "Medium", "Black", "Condensed", NULL};
+    for (int i = 0; styles[i]; i++)
+        if (strstr(name, styles[i])) return 1;
+    return 0;
+}
+
+static int by_rank(const void *a, const void *b)
+{
+    const char *x = *(char *const *)a, *y = *(char *const *)b;
+    int d = style_rank(x) - style_rank(y);
+    return d ? d : strcmp(x, y);
+}
+
+static jd_face *system_with(int cp, int want)
+{
+    static int opened;
+    if (!opened) {
+        opened = 1;
+        DIR *d = opendir(SYSTEM_FONTS);
+        char **names = NULL;
+        int n = 0;
+        for (struct dirent *e; d && (e = readdir(d));) {
+            if (!font_file(e->d_name)) continue;
+            names = realloc(names, sizeof *names * (size_t)(n + 1));
+            names[n++] = strdup(e->d_name);
+        }
+        if (d) closedir(d);
+        qsort(names, (size_t)n, sizeof *names, by_rank);
+        char path[512];
+        for (int i = 0; i < n; i++) {
+            snprintf(path, sizeof path, SYSTEM_FONTS "/%s", names[i]);
+            open_fallback(path);
+            free(names[i]);
+        }
+        free(names);
+    }
+    return open_with(cp, want);
+}
+#else
+/* fontconfig's fonts for cp, best first: the generic emoji family for emoji, else sans-serif */
+static jd_face *system_with(int cp, int want)
+{
+    if (!FcInit()) return NULL;
+    FcPattern *pat = FcPatternCreate();
+    FcCharSet *cs = FcCharSetCreate();
+    FcCharSetAddChar(cs, (FcChar32)cp);
+    FcPatternAddCharSet(pat, FC_CHARSET, cs);
+    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)(want == 1 ? "emoji" : "sans-serif"));
+    FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res;
+    FcFontSet *set = FcFontSort(NULL, pat, FcFalse, NULL, &res);
+    jd_face *found = NULL;
+    for (int i = 0; set && i < set->nfont && !found; i++) {
+        FcCharSet *has = NULL;
+        FcChar8 *file = NULL;
+        if (FcPatternGetCharSet(set->fonts[i], FC_CHARSET, 0, &has) != FcResultMatch || !FcCharSetHasChar(has, (FcChar32)cp) ||
+            FcPatternGetString(set->fonts[i], FC_FILE, 0, &file) != FcResultMatch || !font_file((const char *)file))
+            continue;
+        jd_face *f = open_fallback((const char *)file);
+        if (f && (want < 0 || f->color == want) && sfnt_glyph(f, cp)) found = f;
+    }
+    if (set) FcFontSetDestroy(set);
+    FcCharSetDestroy(cs);
+    FcPatternDestroy(pat);
+    return found;
+}
+#endif
+
+static jd_face *find_fallback(int cp)
+{
+    int want = emoji_cp(cp);
+    jd_face *f = open_with(cp, want);
+    if (!f) f = system_with(cp, want);
+    if (!f && want && system_emoji_at(cp, 16)->tex.id) f = &system_emoji;
+    if (!f) f = open_with(cp, -1);
+    if (!f) f = system_with(cp, -1);
+    return f;
+}
+
+/* what was found for each codepoint, NULL when no font has it */
+enum { FOUND = 1 << 12 };
+static struct {
+    int cp;
+    jd_face *face;
+} found[FOUND];
+static int nfound;
+
+static jd_face *fallback_for(int cp)
+{
+    unsigned i = (unsigned)cp * 2654435761u & (FOUND - 1);
+    while (found[i].cp && found[i].cp != cp) i = (i + 1) & (FOUND - 1);
+    if (found[i].cp) return found[i].face;
+    jd_face *f = find_fallback(cp);
+    if (nfound > FOUND * 3 / 4) {
+        memset(found, 0, sizeof found);
+        nfound = 0;
+        i = (unsigned)cp * 2654435761u & (FOUND - 1);
+    }
+    found[i].cp = cp, found[i].face = f;
+    nfound++;
+    return f;
+}
+
+/* the face drawing cp in text set in f: NULL for f itself (its glyph *g, raylib's '?' when no font has cp) */
+static jd_face *glyph_face(Font base, int cp, int *g)
+{
+    *g = GetGlyphIndex(base, cp);
+    if (base.glyphs[*g].value == cp || cp < 0x20) return NULL;
+    return fallback_for(cp);
+}
+
+/* an emoji's pixels per strike pixel in text of f at px: its em is f's em */
+static float emoji_scale(jd_face *f, int px, const bitmap_glyph *b)
+{
+    face_metrics(f);
+    return (float)px * (float)f->upem / (float)(f->asc - f->desc) / (float)b->ppem;
+}
+
+/* cp from fb in text of f laid out at px, size logical pixels: its advance */
+/* f's em at px, in pixels */
+static int em_px(jd_face *f, int px)
+{
+    face_metrics(f);
+    return (int)((float)px * (float)f->upem / (float)(f->asc - f->desc) + 0.5f);
+}
+
+static float fallback_advance(jd_face *f, jd_face *fb, int cp, int px, float size)
+{
+    if (fb == &system_emoji) return (float)system_emoji_at(cp, em_px(f, px))->advance * size / (float)px;
+    if (fb->color) {
+        bitmap_glyph b;
+        return cbdt_glyph(fb, sfnt_glyph(fb, cp), &b) ? (float)b.adv * emoji_scale(f, px, &b) * size / (float)px : 0;
+    }
+    return atlas_glyph(&fallen, fb, matched_px(f, fb, px), cp)->adv * size / (float)px;
+}
+
+/* and drawn with the pen at (x at the pen, y the line's top), rasterised at dpx */
+static void fallback_draw(jd_face *f, jd_face *fb, int cp, int dpx, float size, Vector2 pen, Color c)
+{
+    float zs = size / (float)dpx;
+    if (fb == &system_emoji) {
+        const struct emoji *e = system_emoji_at(cp, em_px(f, dpx));
+        if (!e->tex.id) return;
+        Rectangle to = {pen.x, pen.y + (float)(baseline_px(f, dpx) - e->baseline) * zs, (float)e->tex.width * zs,
+                        (float)e->tex.height * zs};
+        DrawTexturePro(e->tex, (Rectangle){0, 0, (float)e->tex.width, (float)e->tex.height}, to, (Vector2){0}, 0,
+                       (Color){255, 255, 255, c.a});
+        return;
+    }
+    if (fb->color) {
+        bitmap_glyph b;
+        if (!cbdt_glyph(fb, sfnt_glyph(fb, cp), &b)) return;
+        float sc = emoji_scale(f, dpx, &b);
+        int w = (int)((float)b.w * sc + 0.5f), h = (int)((float)b.h * sc + 0.5f);
+        Texture2D tex = emoji_texture(fb, cp, &b, w, h);
+        if (!tex.id) return;
+        Rectangle to = {pen.x + (float)b.bx * sc * zs, pen.y + ((float)baseline_px(f, dpx) - (float)b.by * sc) * zs,
+                        (float)w * zs, (float)h * zs};
+        DrawTexturePro(tex, (Rectangle){0, 0, (float)tex.width, (float)tex.height}, to, (Vector2){0}, 0,
+                       (Color){255, 255, 255, c.a});
+        return;
+    }
+    int fpx = matched_px(f, fb, dpx);
+    glyph_atlas *a = text_magnify == 1 ? &fallen : &zoomed;
+    const struct zglyph *z = atlas_glyph(a, fb, fpx, cp);
+    if (z->rec.width <= 0) return;
+    float top = pen.y + (float)(baseline_px(f, dpx) - baseline_px(fb, fpx)) * zs;
+    DrawTexturePro(a->atlas, z->rec, (Rectangle){pen.x + z->ox * zs, top + z->oy * zs, z->rec.width * zs, z->rec.height * zs},
+                   (Vector2){0}, 0, c);
+}
+
+/* every character of s in base itself: raylib draws the string at once */
+static int all_in(Font base, const char *s)
+{
+    for (int i = 0; s[i];) {
+        if ((unsigned char)s[i] < 0x80) {
+            i++;
+            continue;
+        }
+        int n = 0, cp = GetCodepointNext(s + i, &n);
+        i += n > 0 ? n : 1;
+        if (base.glyphs[GetGlyphIndex(base, cp)].value != cp) return 0;
+    }
+    return 1;
+}
+
+float jd_glyph_advance(jd_face *f, float size, int cp)
+{
+    Font base = jd_font_at(f, size);
+    int g;
+    jd_face *fb = glyph_face(base, cp, &g);
+    if (fb) return fallback_advance(f, fb, cp, base.baseSize, size);
+    float scale = size / (float)base.baseSize;
+    return (base.glyphs[g].advanceX ? (float)base.glyphs[g].advanceX : base.recs[g].width) * scale;
+}
+
+/* as MeasureTextEx: the widest line */
+float jd_text_measure(jd_face *f, const char *s, float size)
+{
+    Font base = jd_font_at(f, size);
+    if (all_in(base, s)) return MeasureTextEx(base, s, size, 0).x;
+    float w = 0, line = 0;
+    for (int i = 0; s[i];) {
+        int n = 0, cp = GetCodepointNext(s + i, &n);
+        i += n > 0 ? n : 1;
+        if (cp == '\n') {
+            w = fmaxf(w, line), line = 0;
+            continue;
+        }
+        line += jd_glyph_advance(f, size, cp);
+    }
+    return fmaxf(w, line);
+}
+
+void jd_text_draw(jd_face *f, const char *s, Vector2 at, float size, Color c)
+{
+    Font base = jd_font_at(f, size);
+    if (text_magnify == 1 && all_in(base, s)) {
+        DrawTextEx(base, s, at, size, 0, c);
+        return;
+    }
+    int px = base.baseSize, dpx = text_magnify == 1 ? px : (int)(size * jd_text_density() * text_magnify + 0.5f);
+    float scale = size / (float)px, zs = size / (float)dpx, x = 0, y = 0;
+    for (int i = 0; s[i];) {
+        int n = 0, cp = GetCodepointNext(s + i, &n);
+        i += n > 0 ? n : 1;
+        if (cp == '\n') {
+            y += size + 2; /* raylib's default line spacing, as DrawTextEx */
+            x = 0;
+            continue;
+        }
+        int g;
+        jd_face *fb = glyph_face(base, cp, &g);
+        if (fb) {
+            fallback_draw(f, fb, cp, dpx, size, (Vector2){at.x + x, at.y + y}, c);
+            x += fallback_advance(f, fb, cp, px, size);
+            continue;
+        }
+        /* the base font's glyph, which may be its stand-in for what it lacks or blank for an invisible character */
+        if (cp != ' ' && cp != '\t' && base.recs[g].width > 0) {
+            if (text_magnify == 1) {
+                DrawTextCodepoint(base, base.glyphs[g].value, (Vector2){at.x + x, at.y + y}, size, c);
+            } else {
+                const struct zglyph *z = atlas_glyph(&zoomed, f, dpx, base.glyphs[g].value);
+                if (z->rec.width > 0)
+                    DrawTexturePro(zoomed.atlas, z->rec,
+                                   (Rectangle){at.x + x + z->ox * zs, at.y + y + z->oy * zs, z->rec.width * zs, z->rec.height * zs},
+                                   (Vector2){0}, 0, c);
+            }
+        }
+        x += (base.glyphs[g].advanceX ? (float)base.glyphs[g].advanceX : base.recs[g].width) * scale;
+    }
+}

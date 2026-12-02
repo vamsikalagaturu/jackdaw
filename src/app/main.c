@@ -141,6 +141,7 @@ int main(int argc, char **argv)
         printf("%s %s\n", JD_APP_NAME, jd_version);
         return 0;
     }
+    if (plat_hand_off(argc > 1 ? argv[1] : NULL)) return 0;
     plat_init();
     /* a phone's GPU (and the emulator's) may offer no multisampled surface: asking for one leaves no window */
     if (!plat_touch()) SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
@@ -162,6 +163,7 @@ int main(int argc, char **argv)
     apply_prefs(&app);
     accounts_start(&app);
     calendar_start(&app);
+    char *held_link = NULL;
 
     while (!WindowShouldClose()) {
         plat_frame(current_mode(&app) == MODE_INSERT);
@@ -184,6 +186,17 @@ int main(int argc, char **argv)
             if (account != app.cur) account_switch(&app, account);
             if (account == app.cur) mail_open_message(&app, id);
             SetWindowFocused();
+        }
+        /* a link that comes before there is an account waits for one */
+        char *link;
+        while ((link = plat_open_poll())) {
+            free(held_link);
+            held_link = link;
+        }
+        if (held_link && !app.show_form) {
+            compose_mailto(&app, held_link);
+            free(held_link);
+            held_link = NULL;
         }
         if (!app.show_form && IsKeyPressed(KEY_COMMA) && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)))
             settings_open(&app);
@@ -210,6 +223,7 @@ int main(int argc, char **argv)
             app.print_message = 0;
         }
     }
+    free(held_link);
     pending_tick(&app, 1);
     app_disconnect(&app);
     accounts_stop(&app);

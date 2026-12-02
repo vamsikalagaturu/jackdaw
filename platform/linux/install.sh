@@ -35,10 +35,13 @@ cat >"$APPS/jackdaw.desktop" <<EOF
 Type=Application
 Name=jackdaw
 Comment=Keyboard-first mail client
-Exec=$BIN/jackdaw
+Exec=$BIN/jackdaw %u
 Icon=jackdaw
 Terminal=false
 Categories=Network;Email;
+MimeType=x-scheme-handler/mailto;
 EOF
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" 2>/dev/null || true
+# the desktop's mail program, for mailto: links anywhere
+command -v xdg-mime >/dev/null && xdg-mime default jackdaw.desktop x-scheme-handler/mailto || true
 echo "installed $VERSION as $BIN/jackdaw"

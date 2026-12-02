@@ -84,22 +84,37 @@ static int zoom_at = ZOOM_NONE;
 
 int reader_zoom_percent(void) { return (int)(zooms[zoom_at] * 100 + 0.5f); }
 
-void reader_zoom(jd_app *app, int dir)
-{
-    int to = dir ? zoom_at + dir : ZOOM_NONE;
-    if (to < 0 || to >= ZOOMS || to == zoom_at) return;
-    zoom_at = to;
-    /* the open messages laid out again at the new size, as a new Message text size does (apply_prefs) */
-    for (int t = 0; t < app->ntabs; t++)
-        if (app->tabs[t].conv.thread) conv_open(app, &app->tabs[t].conv, app->tabs[t].conv.thread, app->tabs[t].conv.message);
-    notify_user(app, "Message zoom %d%%", reader_zoom_percent());
-}
-
 static void text_size(jd_app *app)
 {
     TEXT_SIZE = roundf((float)(app->prefs.reader_text ? app->prefs.reader_text : 15) * zooms[zoom_at]);
     LINE_H = (float)(int)(TEXT_SIZE * 1.4f + 0.5f);
     K = TEXT_SIZE / 15.0f;
+}
+
+/* Opening them again would read every message from disk, decode its images, parse its HTML and play the opening
+   slide; only the layout depends on the size. The place read keeps its share of the conversation's height. */
+void conv_text_resized(jd_app *app)
+{
+    float was = TEXT_SIZE;
+    text_size(app);
+    for (int t = 0; t < app->ntabs; t++) {
+        jd_conv *c = &app->tabs[t].conv;
+        for (int i = 0; i < c->n; i++) {
+            jd_reading *r = &c->reading[i];
+            if (r->html) jd_html_set_size(r->html, TEXT_SIZE);
+            r->html_w = r->wrapped_for = 0;
+        }
+        if (was > 0) c->scroll *= TEXT_SIZE / was;
+    }
+}
+
+void reader_zoom(jd_app *app, int dir)
+{
+    int to = dir ? zoom_at + dir : ZOOM_NONE;
+    if (to < 0 || to >= ZOOMS || to == zoom_at) return;
+    zoom_at = to;
+    conv_text_resized(app);
+    notify_user(app, "Message zoom %d%%", reader_zoom_percent());
 }
 
 jd_conv *preview(jd_app *app)
@@ -228,9 +243,7 @@ static void load_text(jd_app *app, jd_reading *r)
 static void follow_link(jd_app *app, const char *url)
 {
     if (strncasecmp(url, "mailto:", 7) == 0) {
-        compose_open(app, COMPOSE_NEW, 0);
-        jd_tab *t = &app->tabs[app->tab];
-        if (t->kind == TAB_COMPOSE) compose_set_to(t->compose, url + 7);
+        compose_mailto(app, url);
         return;
     }
     free(app->error);
@@ -1086,7 +1099,7 @@ static void chip_menu_draw(jd_app *app, jd_conv *c)
         notify_user(app, "Copied %s", chip_addr);
         break;
     case 1: {
-        char *both = jd_printf("%s <%s>", chip_name, chip_addr);
+        char *both = jd_name_addr(chip_name, chip_addr);
         SetClipboardText(both);
         notify_user(app, "Copied %s", both);
         free(both);
@@ -1321,7 +1334,9 @@ static float draw_files(jd_app *app, jd_reading *m, float x, float y, float w, R
         jd_text_fit(ui, label, cx + 14 + is, y + ty, lw, ts, JD_NORD6, 0);
         Rectangle dl = {cx + cw - ch, y, ch, ch};
         int on_dl = hover && CheckCollisionPointRec(GetMousePosition(), dl);
-        if (on_dl) DrawRectangleRounded(dl, 0.3f, 6, JD_NORD1);
+        if (on_dl)
+            DrawRectangleRounded((Rectangle){dl.x + 3, dl.y + 3, dl.width - 6, dl.height - 6}, 0.3f, 6,
+                                 ColorLerp(JD_NORD3, JD_NORD4, 0.18f));
         jd_icon("download", dl.x + iy, dl.y + iy, is, on_dl ? JD_NORD8 : hover ? JD_NORD4 : JD_MUTED);
         if (clicked(dl, clip, app)) save_attachment(app, m, f);
         else if (clicked(chip, clip, app)) open_attachment(app, m, f);

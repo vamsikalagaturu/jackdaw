@@ -107,11 +107,9 @@ void apply_prefs(jd_app *app)
     plat_push(app->prefs.notify && app->prefs.push);
     fx_enable(app->prefs.effects);
     load_fonts(app);
-    /* HTML is laid out with the message text size as its default: open messages are read again for a new one */
+    /* HTML is laid out with the message text size as its default: open messages are laid out again for a new one */
     static int laid_out_size;
-    if (laid_out_size && laid_out_size != app->prefs.reader_text)
-        for (int t = 0; t < app->ntabs; t++)
-            if (app->tabs[t].conv.thread) conv_open(app, &app->tabs[t].conv, app->tabs[t].conv.thread, app->tabs[t].conv.message);
+    if (laid_out_size && laid_out_size != app->prefs.reader_text) conv_text_resized(app);
     laid_out_size = app->prefs.reader_text;
     for (int t = 0; t < app->ntabs; t++) {
         jd_conv *c = &app->tabs[t].conv;

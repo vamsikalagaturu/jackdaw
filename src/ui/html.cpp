@@ -41,7 +41,6 @@ struct font_handle {
     jd_face *face;
     float size;
     int decoration;
-    Font font() const { return jd_font_at(face, size); }
 };
 
 /* on a whole screen pixel, so glyphs rasterised for their size land texel on pixel */
@@ -154,7 +153,7 @@ public:
         std::string text;
         jd_face *face;
         float size;
-        Font font() const { return jd_font_at(face, size); }
+        float width(const char *s) const { return jd_text_measure(face, s, size); }
     };
     std::vector<run> runs;
     bool collecting = false;
@@ -182,7 +181,7 @@ public:
             fm->descent = f->size * DESCENT;
             fm->height = fm->ascent + fm->descent;
             fm->x_height = f->size * 0.53f;
-            fm->ch_width = MeasureTextEx(f->font(), "0", f->size, 0).x;
+            fm->ch_width = jd_text_measure(f->face, "0", f->size);
             /* an underline or strike runs on through the spaces, as litehtml's own containers draw it */
             fm->draw_spaces = d.decoration_line != litehtml::text_decoration_line_none;
             fm->sub_shift = f->size * 0.2f;
@@ -196,7 +195,7 @@ public:
     litehtml::pixel_t text_width(const char *text, litehtml::uint_ptr h) override
     {
         auto *f = reinterpret_cast<font_handle *>(h);
-        return MeasureTextEx(f->font(), text, f->size, 0).x;
+        return jd_text_measure(f->face, text, f->size);
     }
 
     void draw_text(litehtml::uint_ptr, const char *text, litehtml::uint_ptr h, litehtml::web_color color,
@@ -209,13 +208,12 @@ public:
             content_bottom = std::max(content_bottom, (float)(pos.y + pos.height));
             /* the spaces drawn for an underline are not text to select: the gaps between runs stand for them */
             if (text && text[strspn(text, " ")])
-                runs.push_back(run{pos.x, top, MeasureTextEx(f->font(), text, f->size, 0).x, f->size * (ASCENT + DESCENT),
+                runs.push_back(run{pos.x, top, jd_text_measure(f->face, text, f->size), f->size * (ASCENT + DESCENT),
                                    text, f->face, f->size});
             return;
         }
         Color c = text_color(color);
-        Font font = f->font();
-        float w = MeasureTextEx(font, text, f->size, 0).x, t = std::max(1.0f, f->size / 14);
+        float w = jd_text_measure(f->face, text, f->size), t = std::max(1.0f, f->size / 14);
         auto linked = drawn_at.find(place(pos.x, top));
         if (linked == drawn_at.end()) {
             jd_text_draw(f->face, text, Vector2{snap(pos.x), snap(top)}, f->size, c);
@@ -226,8 +224,8 @@ public:
             int at = 0;
             auto piece = [&](int to, Color pc, bool underline) {
                 if (to <= at) return;
-                float x0 = at ? MeasureTextEx(font, s.substr(0, (size_t)at).c_str(), f->size, 0).x : 0;
-                float x1 = MeasureTextEx(font, s.substr(0, (size_t)to).c_str(), f->size, 0).x;
+                float x0 = at ? jd_text_measure(f->face, s.substr(0, (size_t)at).c_str(), f->size) : 0;
+                float x1 = jd_text_measure(f->face, s.substr(0, (size_t)to).c_str(), f->size);
                 jd_text_draw(f->face, s.substr((size_t)at, (size_t)(to - at)).c_str(), Vector2{snap(pos.x + x0), snap(top)}, f->size, pc);
                 if (underline) DrawRectangleV(Vector2{pos.x + x0, top + f->size * ASCENT + t}, Vector2{x1 - x0, t}, pc);
                 at = to;
@@ -298,7 +296,7 @@ public:
         default: {
             auto *f = reinterpret_cast<font_handle *>(m.font);
             std::string n = std::to_string(m.index) + ".";
-            float w = f ? MeasureTextEx(f->font(), n.c_str(), f->size, 0).x : 0;
+            float w = f ? jd_text_measure(f->face, n.c_str(), f->size) : 0;
             if (f) jd_text_draw(f->face, n.c_str(), Vector2{snap(m.pos.x + m.pos.width - w), snap(m.pos.y - f->size * 0.1f)}, f->size, c);
         }
         }
@@ -462,8 +460,8 @@ int offset_in(const container::run &r, float x)
     while (i < n) {
         int next = i + 1;
         while (next < n && ((unsigned char)r.text[next] & 0xc0) == 0x80) next++;
-        float w_next = MeasureTextEx(r.font(), r.text.substr(0, (size_t)next).c_str(), r.size, 0).x;
-        float w_here = i ? MeasureTextEx(r.font(), r.text.substr(0, (size_t)i).c_str(), r.size, 0).x : 0;
+        float w_next = r.width(r.text.substr(0, (size_t)next).c_str());
+        float w_here = i ? r.width(r.text.substr(0, (size_t)i).c_str()) : 0;
         if (r.x + (w_here + w_next) / 2 > x) break;
         i = next;
     }
@@ -576,7 +574,7 @@ extern "C" int jd_html_selection_ends(jd_html *h, float *ax, float *ay, float *b
     const auto &a = runs[(size_t)h->sel_a.run], &b = runs[(size_t)h->sel_b.run];
     float z = h->zoom;
     auto x_at = [](const container::run &r, int at) {
-        return r.x + (at ? MeasureTextEx(r.font(), r.text.substr(0, (size_t)at).c_str(), r.size, 0).x : 0);
+        return r.x + (at ? r.width(r.text.substr(0, (size_t)at).c_str()) : 0);
     };
     *ax = x_at(a, h->sel_a.at) * z, *ay = (a.y + a.size * 0.5f - a.size * 0.625f) * z;
     *bx = x_at(b, h->sel_b.at) * z, *by = (b.y + b.size * 0.5f - b.size * 0.625f) * z;
@@ -628,7 +626,7 @@ bool same_line(const container::run &a, const container::run &b)
 
 float caret_x(const container::run &r, int at)
 {
-    return r.x + (at ? MeasureTextEx(r.font(), r.text.substr(0, (size_t)at).c_str(), r.size, 0).x : 0);
+    return r.x + (at ? r.width(r.text.substr(0, (size_t)at).c_str()) : 0);
 }
 
 /* in the line holding run i, the place nearest x */
@@ -743,8 +741,8 @@ static void draw_selection(jd_html *h, float x, float y)
     for (int i = h->sel_a.run; i <= h->sel_b.run && i < (int)runs.size(); i++) {
         const auto &r = runs[(size_t)i];
         int from = i == h->sel_a.run ? h->sel_a.at : 0, to = i == h->sel_b.run ? h->sel_b.at : (int)r.text.size();
-        float x0 = from ? MeasureTextEx(r.font(), r.text.substr(0, (size_t)from).c_str(), r.size, 0).x : 0;
-        float x1 = MeasureTextEx(r.font(), r.text.substr(0, (size_t)to).c_str(), r.size, 0).x;
+        float x0 = from ? r.width(r.text.substr(0, (size_t)from).c_str()) : 0;
+        float x1 = r.width(r.text.substr(0, (size_t)to).c_str());
         /* the gap to the next run on the line is selected too, so a selected phrase reads as one band */
         if (i != h->sel_b.run && i + 1 < (int)runs.size() && runs[(size_t)i + 1].y < r.y + r.h * 0.6f)
             x1 = runs[(size_t)i + 1].x - r.x;
@@ -778,6 +776,11 @@ extern "C" jd_html *jd_html_new(const char *html, const jd_fonts *fonts, float s
         return nullptr;
     }
     return h;
+}
+
+extern "C" void jd_html_set_size(jd_html *h, float size)
+{
+    h->base_zoom = size > 0 ? size / BASE_SIZE : 1;
 }
 
 extern "C" void jd_html_add_image(jd_html *h, const char *src, const char *data, size_t len)
@@ -950,8 +953,8 @@ extern "C" char *jd_html_link_at(jd_html *h, float x, float y)
         const auto &r = runs[i];
         if (h->box.links[i].empty() || y < r.y || y >= r.y + r.h || x < r.x || x >= r.x + r.w) continue;
         for (const auto &l : h->box.links[i]) {
-            float x0 = l.from ? MeasureTextEx(r.font(), r.text.substr(0, (size_t)l.from).c_str(), r.size, 0).x : 0;
-            float x1 = MeasureTextEx(r.font(), r.text.substr(0, (size_t)l.to).c_str(), r.size, 0).x;
+            float x0 = l.from ? r.width(r.text.substr(0, (size_t)l.from).c_str()) : 0;
+            float x1 = r.width(r.text.substr(0, (size_t)l.to).c_str());
             if (x >= r.x + x0 && x < r.x + x1) return strdup(l.url.c_str());
         }
     }

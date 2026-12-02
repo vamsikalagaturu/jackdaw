@@ -4,6 +4,32 @@ What changed in each release, newest first, in the form of [Keep a Changelog 1.1
 `platform/release.sh` publishes a version's section as its GitHub release notes, and stops when the version has
 none: add it with the change. Releases before 0.3.4 have their notes on GitHub.
 
+## [0.3.8] - 2026-12-02
+
+### Added
+
+- jackdaw handles `mailto:` links, with the link's Cc, Bcc, subject and body. On Linux, `install.sh` makes it the
+  desktop's mail handler, and a link opened while jackdaw runs goes to the running window. On Android, apps that send
+  mail offer jackdaw.
+- Emoji in subjects, names and mail are shown in colour instead of "?", as are characters of other scripts (Chinese,
+  Japanese, Korean) from the system's fonts. On Android the system draws the emoji.
+
+### Changed
+
+- Zooming the reader keeps the place in the mail, without reloading it or sliding it in.
+
+### Fixed
+
+- A name with a comma (`"PSYONIC, Inc."`) picked from the address suggestions, or in a draft opened again, no longer
+  splits into two broken addresses when the mail is sent.
+- Opening or collapsing a folder while mail syncs no longer freezes jackdaw until the server answers.
+- A new mail's notification shows its text when expanded, and tapping it opens the mail without a wait for it to
+  download.
+- Sender avatars use the letters of a name, not an emoji in it.
+- Toolbar icons no longer disappear when hovered after a while.
+- On phones, a tap on the reader's zoom menu no longer selects text in the mail under it.
+- An attachment's download button no longer looks cut out of its chip when hovered.
+
 ## [0.3.7] - 2026-11-28
 
 ### Added

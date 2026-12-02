@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(jackdaw VERSION 0.3.7 DESCRIPTION "Mail client for Linux and Android" LANGUAGES C CXX)
+project(jackdaw VERSION 0.3.8 DESCRIPTION "Mail client for Linux and Android" LANGUAGES C CXX)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 # litehtml (HTML mail) is C++17; everything else is C
@@ -174,7 +174,7 @@ if(ANDROID)
   set(JD_PLATFORM_SOURCES platform/android/android_main.c)
 else()
   set(JD_PLATFORM_SOURCES platform/linux/app_linux.c platform/linux/secret_linux.c platform/linux/notify_linux.c
-      platform/linux/portal_linux.c)
+      platform/linux/portal_linux.c platform/linux/open_linux.c)
 endif()
 # the test server's CA, for a debug APK to reach it (platform/android/build.sh passes it)
 set(JD_TEST_CA "" CACHE FILEPATH "a CA certificate the app trusts besides the system's (Android test builds)")

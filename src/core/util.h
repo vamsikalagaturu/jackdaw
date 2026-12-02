@@ -10,6 +10,9 @@ char *jd_strdup(const char *s);
 void jd_wipe(void *p, size_t n);
 char *jd_strndup(const char *s, size_t n);char *jd_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 int jd_streq(const char *a, const char *b);
+/* "name <addr>" as an address list reads it back: a name with specials (as "Hoppe, Kirstin") quoted (RFC 5322
+   section 3.2.3); the bare addr without a name */
+char *jd_name_addr(const char *name, const char *addr);
 /* Web and mail links in text. One starts with its scheme and runs to a space, a quote or an angle bracket (so
    <https://...> is delimited as RFC 3986 Appendix C recommends for links in text), sentence punctuation left off its
    end. Where the link starting at byte i of t ends; i when none starts there. */
