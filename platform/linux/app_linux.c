@@ -115,6 +115,12 @@ static void take_taps(void)
 }
 
 void plat_init(void) {}
+
+unsigned char *plat_emoji(int cp, int px, int *w, int *h, int *baseline, int *advance)
+{
+    (void)cp, (void)px, (void)w, (void)h, (void)baseline, (void)advance;
+    return NULL;
+}
 /* GetWindowHandle is the native window (a wl_surface on Wayland), not GLFW's: raylib's window is the one whose
    context it made current */
 void plat_window_ready(void)

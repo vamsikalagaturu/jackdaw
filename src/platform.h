@@ -5,6 +5,11 @@
    plat_window_ready after it (Android: touch and the soft keyboard), plat_frame at the start of every frame,
    typing when a text field has the keys (Android shows the soft keyboard then). */
 void plat_init(void);
+/* Before plat_init, with the link jackdaw was started with (argv[1], or NULL): 1 when a jackdaw already running
+   took it (or was brought to the front), and this one is to exit; else 0, and the link waits in plat_open_poll. */
+int plat_hand_off(const char *uri);
+/* a mailto: link handed to the running app (by the desktop or another app), once; free() it. NULL when none. */
+char *plat_open_poll(void);
 void plat_window_ready(void);
 void plat_frame(int typing);
 /* pixels per interface pixel at 100%: 1 on desktops (raylib scales HiDPI itself), the screen density on phones */
@@ -63,6 +68,10 @@ void plat_notify_shutdown(void);
 /* The system's file chooser, opened without blocking; the chosen paths arrive later through plat_picked_files
    (NULL until then, and when nothing was chosen). Returns -1 when there is no chooser. */
 int plat_pick_files(const char *title);
+/* Android: the emoji cp as the system draws it at an em of px pixels, as RGBA (free() it), with its size, its
+   baseline from the top and its advance. NULL where no font has it, and on desktops, whose emoji font jackdaw
+   reads itself. */
+unsigned char *plat_emoji(int cp, int px, int *w, int *h, int *baseline, int *advance);
 /* the system's handler for a link (browser for http/https) */
 int plat_open_uri(const char *uri);
 /* the system's share sheet for text; -1 when there is none */

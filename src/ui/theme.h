@@ -54,7 +54,7 @@ Rectangle jd_to_pixels(Rectangle r);
 void jd_scissor(float x, float y, float w, float h);
 void jd_scissor_end(void);
 
-/* a font file, measured through jd_font_at and drawn through jd_text_draw */
+/* a font file, measured through jd_text_measure and drawn through jd_text_draw */
 typedef struct jd_face jd_face;
 typedef struct {
     jd_face *regular;
@@ -65,6 +65,10 @@ typedef struct {
 Font jd_font_at(jd_face *f, float size);
 /* s laid out by jd_font_at's metrics, its glyphs drawn from f rasterised for the jd_text_magnify magnification */
 void jd_text_draw(jd_face *f, const char *s, Vector2 at, float size, Color c);
+/* What f lacks comes from a system font that has it (emoji in color), so text is measured through these, not
+   through jd_font_at's Font: the width of s (its widest line), and one character's advance. */
+float jd_text_measure(jd_face *f, const char *s, float size);
+float jd_glyph_advance(jd_face *f, float size, int cp);
 /* screen pixels per logical pixel of text: interface scale x display HiDPI x jd_text_zoom */
 float jd_text_density(void);
 void jd_text_zoom(float zoom);

@@ -1290,15 +1290,9 @@ static char *addresses_of(jd_store *s, int64_t id, int role)
     jd_buf b = {0};
     while (sqlite3_step(st) == SQLITE_ROW) {
         const char *name = (const char *)sqlite3_column_text(st, 0), *addr = (const char *)sqlite3_column_text(st, 1);
-        if (b.len) jd_buf_adds(&b, ", ");
-        if (name && name[0]) {
-            /* RFC 5322 section 3.2.3: a name with specials (as "Hoppe, Kirstin") goes in quotes */
-            if (strpbrk(name, "()<>[]:;@\\,.\"")) {
-                jd_buf_adds(&b, "\"");
-                for (const char *p = name; *p; p++) jd_buf_addf(&b, "%s%c", *p == '"' || *p == '\\' ? "\\" : "", *p);
-                jd_buf_addf(&b, "\" <%s>", addr ? addr : "");
-            } else jd_buf_addf(&b, "%s <%s>", name, addr ? addr : "");
-        } else jd_buf_adds(&b, addr ? addr : "");
+        char *one = jd_name_addr(name, addr);
+        jd_buf_addf(&b, "%s%s", b.len ? ", " : "", one);
+        free(one);
     }
     sqlite3_finalize(st);
     return b.s;

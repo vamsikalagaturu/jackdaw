@@ -91,9 +91,9 @@ static char *address_list(struct mailimf_address_list *al)
         if (ad->ad_type != MAILIMF_ADDRESS_MAILBOX) continue;
         struct mailimf_mailbox *mb = ad->ad_data.ad_mailbox;
         char *name = mb->mb_display_name ? jd_mime_header(mb->mb_display_name) : NULL;
-        if (name && name[0]) jd_buf_addf(&b, "%s%s <%s>", b.len ? ", " : "", name, mb->mb_addr_spec);
-        else jd_buf_addf(&b, "%s%s", b.len ? ", " : "", mb->mb_addr_spec);
-        free(name);
+        char *one = jd_name_addr(name, mb->mb_addr_spec);
+        jd_buf_addf(&b, "%s%s", b.len ? ", " : "", one);
+        free(one), free(name);
     }
     return b.s;
 }

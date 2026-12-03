@@ -77,23 +77,91 @@ int compose_visual(struct jd_compose *c)
 
 static int64_t next_serial = 1;
 
-/* from a mailto: link (RFC 6068): the address part, up to any ?query */
-void compose_set_to(struct jd_compose *c, const char *mailto)
+void compose_set_to(struct jd_compose *c, const char *address)
+{
+    jd_field_set(&c->fields[C_TO], address);
+    c->focus = C_SUBJECT;
+}
+
+/* RFC 6068 percent-decoding; '+' stays '+'. Line breaks come as %0D%0A: the body keeps them as \n, a header
+   field gets a space, so no value can add a header line of its own. */
+static char *mailto_decode(const char *s, size_t n, int body)
 {
     jd_buf b = {0};
-    for (const char *p = mailto; *p && *p != '?'; p++) {
-        if (*p == '%' && p[1] && p[2]) {
-            char hex[3] = {p[1], p[2], 0};
-            char ch = (char)strtol(hex, NULL, 16);
-            jd_buf_add(&b, &ch, 1);
-            p += 2;
-        } else {
-            jd_buf_add(&b, p, 1);
+    for (size_t i = 0; i < n; i++) {
+        char ch = s[i];
+        if (ch == '%' && i + 2 < n && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            char hex[3] = {s[i + 1], s[i + 2], 0};
+            ch = (char)strtol(hex, NULL, 16);
+            i += 2;
         }
+        if (ch == '\r') continue;
+        if (ch == '\n' && !body) ch = ' ';
+        if (ch) jd_buf_add(&b, &ch, 1);
     }
-    jd_field_set(&c->fields[C_TO], b.s);
-    jd_buf_free(&b);
-    c->focus = C_SUBJECT;
+    return b.s ? b.s : jd_strdup("");
+}
+
+/* "a@x,b@y" onto a recipient list as "a@x, b@y" */
+static void mailto_addresses(jd_buf *list, const char *s)
+{
+    while (*s) {
+        size_t n = strcspn(s, ",");
+        const char *a = s, *e = s + n;
+        while (a < e && isspace((unsigned char)*a)) a++;
+        while (e > a && isspace((unsigned char)e[-1])) e--;
+        if (e > a) jd_buf_addf(list, "%s%.*s", list->len ? ", " : "", (int)(e - a), a);
+        s += n + (s[n] == ',');
+    }
+}
+
+/* RFC 6068: mailto:addresses?hfield=value&...; to, cc, bcc, subject, body and in-reply-to are taken, other
+   header fields are dropped (section 6: a link must not set what the user does not see) */
+void compose_mailto(jd_app *app, const char *url)
+{
+    if (strncasecmp(url, "mailto:", 7) == 0) url += 7;
+    compose_open(app, COMPOSE_NEW, 0);
+    jd_tab *t = &app->tabs[app->tab];
+    if (t->kind != TAB_COMPOSE) return;
+    struct jd_compose *c = t->compose;
+    jd_buf to = {0}, cc = {0}, bcc = {0};
+    char *subject = NULL, *body = NULL;
+    size_t path = strcspn(url, "?");
+    char *addrs = mailto_decode(url, path, 0);
+    mailto_addresses(&to, addrs);
+    free(addrs);
+    for (const char *p = url[path] ? url + path + 1 : url + path; *p;) {
+        size_t n = strcspn(p, "&"), eq = strcspn(p, "=");
+        if (eq < n) {
+            char *name = mailto_decode(p, eq, 0);
+            int is_body = strcasecmp(name, "body") == 0;
+            char *value = mailto_decode(p + eq + 1, n - eq - 1, is_body);
+            if (strcasecmp(name, "to") == 0) mailto_addresses(&to, value);
+            else if (strcasecmp(name, "cc") == 0) mailto_addresses(&cc, value);
+            else if (strcasecmp(name, "bcc") == 0) mailto_addresses(&bcc, value);
+            else if (strcasecmp(name, "subject") == 0 && !subject) subject = jd_strdup(value);
+            else if (is_body && !body) body = jd_strdup(value);
+            else if (strcasecmp(name, "in-reply-to") == 0 && value[0] && !c->in_reply_to) {
+                c->in_reply_to = jd_strdup(value);
+                c->references = jd_strdup(value);
+            }
+            free(name), free(value);
+        }
+        p += n + (p[n] == '&');
+    }
+    jd_field_set(&c->fields[C_TO], to.s);
+    jd_field_set(&c->fields[C_CC], cc.s);
+    jd_field_set(&c->fields[C_BCC], bcc.s);
+    jd_field_set(&c->fields[C_SUBJECT], subject);
+    c->show_cc = cc.len || bcc.len;
+    if (body && body[0]) {
+        char *text = jd_printf("%s%s", body, c->body.text ? c->body.text : "");
+        jd_editor_set(&c->body, text);
+        free(text);
+    }
+    c->focus = !to.len ? C_TO : !subject || !subject[0] ? C_SUBJECT : C_BODY;
+    jd_buf_free(&to), jd_buf_free(&cc), jd_buf_free(&bcc);
+    free(subject), free(body);
 }
 
 const char *compose_title(struct jd_compose *c)
@@ -864,7 +932,7 @@ static void accept_suggestion(struct jd_compose *c, int i)
     const jd_contact *k = &c->sugg[i];
     size_t keep = (size_t)(current_token(f) - jd_field_text(f));
     char *head = jd_strndup(jd_field_text(f), keep);
-    char *entry = k->name && k->name[0] ? jd_printf("%s <%s>", k->name, k->addr) : jd_strdup(k->addr);
+    char *entry = jd_name_addr(k->name, k->addr);
     char *value = jd_printf("%s%s%s, ", head, keep && head[keep - 1] != ' ' ? " " : "", entry);
     jd_field_set(f, value);
     free(head), free(entry), free(value);

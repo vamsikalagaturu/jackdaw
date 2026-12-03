@@ -1383,23 +1383,37 @@ static Color avatar_color(const char *key)
     return (Color){v >> 16 & 0xff, v >> 8 & 0xff, v & 0xff, 0xff};
 }
 
-/* the first letter of the first and the last word, as UTF-8 */
+/* a character that can stand for a name: not punctuation, a symbol or an emoji ("📦 DHL Paket" is D P) */
+static int name_char(int cp)
+{
+    if (cp < 0x80) return isalnum(cp);
+    return cp >= 0xc0 && !(cp >= 0x2000 && cp <= 0x2bff) && !(cp >= 0x3000 && cp <= 0x303f) &&
+           !(cp >= 0xe000 && cp <= 0xf8ff) && !(cp >= 0xfe00 && cp <= 0xfe0f) && !(cp >= 0x1f000 && cp <= 0x1faff);
+}
+
+/* the first letter of the first and the last word that have one, as UTF-8 */
 static void initials(const char *name, char *out)
 {
-    out[0] = 0;
-    const char *first = name, *last = NULL;
-    while (*first == ' ' || *first == '"') first++;
-    for (const char *p = first; *p && *p != ',' && *p != '<'; p++)
-        if (*p == ' ' && p[1] && p[1] != ' ' && p[1] != '<') last = p + 1;
+    const char *picks[2] = {NULL, NULL};
+    int lens[2] = {0, 0};
+    int words = 0, in_word = 0;
+    for (const char *p = name; *p && *p != ',' && *p != '<';) {
+        int len = 0, cp = GetCodepointNext(p, &len);
+        if (len < 1) len = 1;
+        if (cp == ' ') {
+            in_word = 0;
+        } else if (!in_word && name_char(cp)) {
+            in_word = 1;
+            int k = words++ ? 1 : 0;
+            picks[k] = p, lens[k] = len;
+        }
+        p += len;
+    }
     int n = 0;
-    const char *picks[2] = {first, last};
     for (int k = 0; k < 2; k++) {
-        const char *s = picks[k];
-        if (!s || !*s) continue;
-        int len = 1;
-        while (s[len] && ((unsigned char)s[len] & 0xc0) == 0x80) len++;
-        memcpy(out + n, s, (size_t)len);
-        n += len;
+        if (!picks[k]) continue;
+        memcpy(out + n, picks[k], (size_t)lens[k]);
+        n += lens[k];
     }
     out[n] = 0;
     if (n && (unsigned char)out[0] < 0x80) out[0] = (char)toupper((unsigned char)out[0]);
@@ -1409,7 +1423,8 @@ void sender_avatar(jd_app *app, const char *name, const char *addr, float cx, fl
 {
     DrawCircleV((Vector2){cx, cy}, r, avatar_color(addr));
     char in[12];
-    initials(name, in);
+    initials(name ? name : "", in);
+    if (!in[0]) initials(addr ? addr : "", in);
     float w = jd_text_width(&app->ui, in, r * 0.8f, 1);
     jd_text(&app->ui, in, cx - w / 2, cy - r * 0.42f, r * 0.8f, (Color){0xff, 0xff, 0xff, 0xff}, 1);
 }

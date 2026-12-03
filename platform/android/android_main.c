@@ -1070,6 +1070,55 @@ int64_t plat_notify_poll(void)
 
 void plat_notify_shutdown(void) {}
 
+unsigned char *plat_emoji(int cp, int px, int *w, int *h, int *baseline, int *advance)
+{
+    JNIEnv *e = jni();
+    if (!e) return NULL;
+    (*e)->PushLocalFrame(e, 8);
+    jobject act = GetAndroidApp()->activity->clazz;
+    jclass c = (*e)->GetObjectClass(e, act);
+    jmethodID m = (*e)->GetMethodID(e, c, "drawEmoji", "(Ljava/lang/String;I)[I");
+    char utf8[8] = {0};
+    int n = 0;
+    const char *enc = CodepointToUTF8(cp, &n);
+    memcpy(utf8, enc, (size_t)(n < 7 ? n : 7));
+    jintArray got = NULL;
+    if (!jfailed(e) && m) {
+        got = (jintArray)(*e)->CallObjectMethod(e, act, m, (*e)->NewStringUTF(e, utf8), (jint)px);
+        if (jfailed(e)) got = NULL;
+    }
+    unsigned char *rgba = NULL;
+    jsize len = got ? (*e)->GetArrayLength(e, got) : 0;
+    jint *v = len >= 4 ? (*e)->GetIntArrayElements(e, got, NULL) : NULL;
+    if (v && v[0] > 0 && v[1] > 0 && (jsize)v[0] * v[1] + 4 == len) {
+        *w = v[0], *h = v[1], *baseline = v[2], *advance = v[3];
+        rgba = malloc((size_t)*w * (size_t)*h * 4);
+        for (int i = 0; rgba && i < *w * *h; i++) {
+            uint32_t argb = (uint32_t)v[4 + i];
+            unsigned char *p = rgba + 4 * i;
+            p[0] = argb >> 16 & 0xff, p[1] = argb >> 8 & 0xff, p[2] = argb & 0xff, p[3] = argb >> 24;
+        }
+    }
+    if (v) (*e)->ReleaseIntArrayElements(e, got, v, JNI_ABORT);
+    (*e)->PopLocalFrame(e, NULL);
+    return rgba;
+}
+
+/* links arrive as intents (VIEW, SENDTO) to the one activity (singleTask) */
+int plat_hand_off(const char *uri)
+{
+    (void)uri;
+    return 0;
+}
+
+char *plat_open_poll(void)
+{
+    static double asked;
+    if (now() - asked < 0.5) return NULL;
+    asked = now();
+    return java("takeLink", 0);
+}
+
 int plat_install_package(const char *path)
 {
     char *r = java("installPackage", 1, path);
