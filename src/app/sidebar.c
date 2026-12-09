@@ -417,7 +417,10 @@ static void rail_draw(jd_app *app, Rectangle r)
     jd_scissor_end();
     jd_scrollbar(view, content, &app->side_scroll);
     DrawRectangle((int)r.x + 10, (int)bottom, (int)r.width - 20, 1, JD_NORD2);
-    if (icon_button(app, "calendar", (Rectangle){cx, bottom + 8, 40, 34}, "Calendar (g c)", JD_NORD4, &tip, &tip_at))
+    Rectangle cal = {cx, bottom + 8, 40, 34};
+    int cal_on = app->ntabs && app->tabs[app->tab].kind == TAB_CALENDAR;
+    if (cal_on) DrawRectangleRounded(cal, 0.3f, 6, ColorAlpha(JD_NORD10, 0.45f));
+    if (icon_button(app, "calendar", cal, "Calendar (g c)", JD_NORD8, &tip, &tip_at))
         calendar_open(app);
     if (icon_button(app, "settings", (Rectangle){cx, bottom + 44, 40, 34}, "Settings (Ctrl+,)", JD_NORD4, &tip, &tip_at))
         settings_open(app);
@@ -640,8 +643,9 @@ void sidebar_draw(jd_app *app, Rectangle r)
     {
         Rectangle b = {r.x + 12, fy, r.width - 24, 36};
         int hover = CheckCollisionPointRec(GetMousePosition(), b) && free_input;
-        DrawRectangleRounded(b, 0.3f, 6, ColorAlpha(JD_NORD10, 0.16f));
-        jd_tap_face(b, hover && !plat_touch(), 0, 0.3f);
+        if (app->ntabs && app->tabs[app->tab].kind == TAB_CALENDAR)
+            DrawRectangleRounded(b, 0.3f, 6, ColorAlpha(JD_NORD10, 0.45f));
+        else jd_tap_face(b, hover && !plat_touch(), 0, 0.3f);
         jd_tap_icon("calendar", (Rectangle){b.x + 4, b.y + 2, 32, 32}, 16, 1, JD_NORD8, JD_NORD8);
         jd_text(ui, "Calendar", b.x + 38, b.y + 10, 14, JD_NORD6, 1);
         if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) drawer_done(app), calendar_open(app);

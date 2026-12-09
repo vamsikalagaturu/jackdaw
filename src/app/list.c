@@ -304,11 +304,9 @@ static void row_free(jd_thread_row *r)
     free(r->subject), free(r->senders), free(r->snippet), free(r->sender_addr), free(r->folders);
 }
 
-enum { HOME_FLAGGED_ROWS = 3 };
-
-/* Home: snoozed mail back within a day and every scheduled send, then the newest flagged mail (not in Trash or
-   Junk), above the new mail app->rows holds; each row's section in app->row_group, a conversation in the first
-   section that has it. The quick filters narrow them all. */
+/* Home: the new mail app->rows holds, then snoozed mail back within a day and every scheduled send; with the
+   Flagged filter, every flagged conversation (not in Trash or Junk) instead. Each row's section in app->row_group,
+   a conversation in the first section that has it. The other quick filters narrow them all. */
 static void home_rows(jd_app *app)
 {
     jd_list_query base = {.grouped = app->grouped, .unread = app->filter_unread, .flagged = app->filter_flagged,
@@ -326,14 +324,16 @@ static void home_rows(jd_app *app)
     free(d);
     int nback = 0, nflag = 0;
     jd_thread_row *back = NULL, *flag = NULL;
-    if (nids) {
+    if (app->filter_flagged) {
+        /* New narrowed to flagged mail would leave out the flagged mail already read */
+        jd_thread_rows_free(app->rows, app->nrows);
+        app->rows = NULL, app->nrows = 0;
+        flag = jd_store_list(app->view, &base, &nflag);
+    } else if (nids) {
         jd_list_query b = base;
         b.only = ids, b.nonly = nids;
         back = jd_store_list(app->view, &b, &nback);
     }
-    jd_list_query f = base;
-    f.flagged = 1;
-    flag = jd_store_list(app->view, &f, &nflag);
 
     jd_thread_row *out = jd_alloc(sizeof *out * (size_t)(nback + nflag + app->nrows + 1));
     unsigned char *group = jd_alloc((size_t)(nback + nflag + app->nrows + 1));
@@ -341,12 +341,10 @@ static void home_rows(jd_app *app)
     char *trash = NULL, *junk = NULL;
     jd_store_special(app->view, "Trash", &trash);
     jd_store_special(app->view, "Junk", &junk);
-    app->home_more = 0;
     struct {
         jd_thread_row *rows;
         int n, group;
-    } parts[] = {{back, nback, HOME_BACK}, {flag, nflag, HOME_FLAGGED}, {app->rows, app->nrows, HOME_NEW}};
-    int shown_flagged = 0;
+    } parts[] = {{app->rows, app->nrows, HOME_NEW}, {back, nback, HOME_BACK}, {flag, nflag, HOME_FLAGGED}};
     for (int p = 0; p < 3; p++)
         for (int i = 0; i < parts[p].n; i++) {
             jd_thread_row *r = &parts[p].rows[i];
@@ -354,15 +352,10 @@ static void home_rows(jd_app *app)
             int dup = 0;
             for (int j = 0; j < k && !dup; j++) dup = (app->grouped ? out[j].thread : out[j].latest) == key;
             int bin = parts[p].group == HOME_FLAGGED && (jd_streq(r->folders, trash) || jd_streq(r->folders, junk));
-            if (!dup && !bin && parts[p].group == HOME_FLAGGED && shown_flagged == HOME_FLAGGED_ROWS) {
-                app->home_more++;
-                bin = 1;
-            }
             if (dup || bin) {
                 row_free(r);
                 continue;
             }
-            if (parts[p].group == HOME_FLAGGED) shown_flagged++;
             group[k] = (unsigned char)parts[p].group;
             out[k++] = *r;
         }
@@ -2156,7 +2149,6 @@ void list_draw(jd_app *app, Rectangle r)
     /* kept fractional: rounding every frame dropped a slow finger's movement (jd_text snaps text to pixels) */
 
     jd_scissor(area.x, area.y, area.width, area.height);
-    int all_flagged = 0;
     int first = 0;
     for (int lo = 0, hi = app->nrows - 1; lo <= hi;) {
         int mid = (lo + hi) / 2;
@@ -2205,16 +2197,6 @@ void list_draw(jd_app *app, Rectangle r)
         if (ry > area.y + area.height) break;
         if (ry + rh < area.y) continue;
         if (lay.heading[i][0]) jd_text(ui, lay.heading[i], x, ry - HEADER_H + 9, 12, JD_MUTED, 1);
-        /* the flagged mail left out of Home, as a search of every flagged message */
-        if (lay.heading[i][0] && app->row_group && app->row_group[i] == HOME_FLAGGED && app->home_more) {
-            char line[32];
-            snprintf(line, sizeof line, "+%d more", app->home_more);
-            float lw = jd_text_width(ui, line, 12, 0);
-            Rectangle lr = {x + w - lw - 6, ry - HEADER_H + 4, lw + 12, 22};
-            int hover = CheckCollisionPointRec(GetMousePosition(), lr) && over;
-            jd_text(ui, line, x + w - lw, ry - HEADER_H + 9, 12, hover ? JD_NORD8 : JD_NORD9, 0);
-            if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) all_flagged = 1;
-        }
         const jd_thread_row *t = &app->rows[i];
         Rectangle box = {r.x + 8, ry + 1, r.width - 16, rh - 2};
         float came = 1;
@@ -2351,12 +2333,6 @@ void list_draw(jd_app *app, Rectangle r)
         if (came < 1) DrawRectangleRec((Rectangle){r.x, ry, r.width, rh}, ColorAlpha(JD_NORD0, 1 - came));
     }
     jd_scissor_end();
-    if (all_flagged) {
-        app->filter_flagged = 1;
-        app->search_here = 0;
-        run_search(app);
-        return;
-    }
     if (hovered != lift_key) sink_key = lift_key, sink_k = lift_k, lift_key = hovered, lift_k = 0;
     float ease = 1 - expf(-GetFrameTime() / 0.07f);
     lift_k += ((lift_key ? 1.0f : 0.0f) - lift_k) * ease;

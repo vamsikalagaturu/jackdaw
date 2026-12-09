@@ -4,6 +4,8 @@ import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
@@ -22,6 +24,7 @@ import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintDocumentInfo;
 import android.print.PrintManager;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -39,6 +42,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.KeyStore;
@@ -310,9 +314,10 @@ public class JackdawActivity extends NativeActivity {
 
     /* path in the app the system picks for its type, through OpenProvider; null when no app takes it */
     public String openFile(String path) {
-        Uri uri = OpenProvider.uriFor(getPackageName(), path);
+        boolean shared = path.startsWith("content://");
+        Uri uri = shared ? Uri.parse(path) : OpenProvider.uriFor(getPackageName(), path);
         Intent i = new Intent(Intent.ACTION_VIEW);
-        i.setDataAndType(uri, OpenProvider.mimeOf(path));
+        i.setDataAndType(uri, shared ? getContentResolver().getType(uri) : OpenProvider.mimeOf(path));
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         return onUi(() -> {
             try {
@@ -322,6 +327,39 @@ public class JackdawActivity extends NativeActivity {
                 return null;
             }
         });
+    }
+
+    /* plat_publish_download: into the shared Downloads through MediaStore (no permission from Android 10 on), which
+     * renames a name already taken; "name\nuri", null on failure */
+    public String publishDownload(String path) {
+        File f = new File(path);
+        String mime = OpenProvider.mimeOf(path);
+        if (mime.equals("*/*")) mime = "application/octet-stream";
+        ContentResolver r = getContentResolver();
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Downloads.DISPLAY_NAME, f.getName());
+        v.put(MediaStore.Downloads.MIME_TYPE, mime);
+        v.put(MediaStore.Downloads.IS_PENDING, 1);
+        Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (uri == null) return null;
+        try (InputStream in = new FileInputStream(f); OutputStream out = r.openOutputStream(uri)) {
+            if (out == null) throw new IOException("no stream");
+            byte[] buf = new byte[65536];
+            for (int n; (n = in.read(buf)) > 0;) out.write(buf, 0, n);
+        } catch (IOException e) {
+            r.delete(uri, null, null);
+            return null;
+        }
+        v.clear();
+        v.put(MediaStore.Downloads.IS_PENDING, 0);
+        r.update(uri, v, null, null);
+        f.delete();
+        String name = f.getName();
+        try (Cursor c = r.query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+        }
+        Notifier.saved(this, name, uri, mime);
+        return name + "\n" + uri;
     }
 
     public String refreshRate() {
@@ -607,8 +645,17 @@ public class JackdawActivity extends NativeActivity {
             if (codes.length > 0) nativeText(codes);
         }
 
+        /* only past what the old and new text share: a keyboard resends the whole word on every letter, and
+           retyping it from its start erased and redrew the word a backspace (two frames) at a time */
         private void replaceComposing(CharSequence text) {
-            send(composing.codePointCount(0, composing.length()), text);
+            String s = text == null ? "" : text.toString();
+            int same = 0;
+            while (same < composing.length() && same < s.length()) {
+                int a = composing.codePointAt(same);
+                if (a != s.codePointAt(same)) break;
+                same += Character.charCount(a);
+            }
+            send(composing.codePointCount(same, composing.length()), s.substring(same));
         }
 
         @Override

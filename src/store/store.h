@@ -70,6 +70,9 @@ uint32_t *jd_folder_cached(jd_store *s, int64_t folder, int *n);
 int jd_message_locate(jd_store *s, int64_t id, int64_t *folder, char **folder_name, uint32_t *uid, int64_t *size);
 /* uids in folder without a cached body, of messages at or after since and at most max_size bytes */
 uint32_t *jd_folder_uncached(jd_store *s, int64_t folder, int64_t since, int64_t max_size, int *n);
+/* uids in folder without a cached body, at most max_size bytes, of the mail Home lists: unread where new mail
+   counts, flagged outside Junk and Trash, snoozed */
+uint32_t *jd_folder_uncached_home(jd_store *s, int64_t folder, int64_t max_size, int *n);
 int64_t jd_message_id(jd_store *s, int64_t folder, uint32_t uid);
 int64_t jd_message_thread(jd_store *s, int64_t id);
 /* refreshes threads.last_date and threads.unread for the folder's threads and drops empty threads */

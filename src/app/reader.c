@@ -398,7 +398,7 @@ static void save_message(jd_app *app, jd_reading *r)
     char *path = jd_unique_path(jd_download_dir(), name);
     free(app->error);
     app->error = NULL;
-    if (jd_write_file(path, raw, len, 0600) == 0) notify_user(app, "Saved %s", path);
+    if (jd_write_file(path, raw, len, 0600) == 0) notify_saved(app, path, "Saved the message to Downloads");
     else app->error = jd_printf("Cannot write %s", path);
     free(path), free(raw);
 }
@@ -443,16 +443,35 @@ static void save_all_zip(jd_app *app, jd_reading *r)
     jd_mkdirs(jd_download_dir());
     char *path = jd_unique_path(jd_download_dir(), zname);
     if (!n) app->error = jd_strdup("The attachments could not be read.");
-    else if (jd_zip_write(path, e, n) == 0) notify_user(app, "Saved %d files to %s", n, path);
+    else if (jd_zip_write(path, e, n) == 0) {
+        char *label = jd_printf("Saved %d files to Downloads", n);
+        notify_saved(app, path, label);
+        free(label);
+    }
     else app->error = jd_printf("Cannot write %s", path);
     for (int i = 0; i < n; i++) free(names[i]), free((char *)e[i].data);
     free(names), free(e), free(path);
 }
 
+/* the attachment saved last, its download icon a check for a while */
+static struct {
+    int64_t message;
+    int file;
+    double at;
+} saved_file;
+
+static int just_saved(const jd_reading *r, int index)
+{
+    return saved_file.message == r->row.id && saved_file.file == index && GetTime() - saved_file.at < 2;
+}
+
 static void save_attachment(jd_app *app, jd_reading *r, int index)
 {
     char *path = write_attachment(app, r, index, jd_download_dir());
-    if (path) notify_user(app, "Saved %s", path);
+    if (path) {
+        notify_saved(app, path, NULL);
+        saved_file.message = r->row.id, saved_file.file = index, saved_file.at = GetTime();
+    }
     free(path);
 }
 
@@ -1308,7 +1327,10 @@ static float draw_files(jd_app *app, jd_reading *m, float x, float y, float w, R
         int hover = CheckCollisionPointRec(GetMousePosition(), box) && CheckCollisionPointRec(GetMousePosition(), clip);
         DrawRectangleLinesEx(box, 1, hover ? JD_NORD8 : JD_NORD2);
         Rectangle dl = {tx + tw - 30, y + 4, 26, 26};
-        if (hover) {
+        if (just_saved(m, f)) {
+            DrawRectangleRounded(dl, 0.3f, 6, ColorAlpha(JD_NORD0, 0.85f));
+            jd_icon("check", dl.x + 5, dl.y + 5, 16, JD_GREEN);
+        } else if (hover) {
             DrawRectangleRounded(dl, 0.3f, 6, ColorAlpha(JD_NORD0, 0.85f));
             jd_icon("download", dl.x + 5, dl.y + 5, 16, CheckCollisionPointRec(GetMousePosition(), dl) ? JD_NORD8 : JD_NORD4);
         }
@@ -1337,7 +1359,8 @@ static float draw_files(jd_app *app, jd_reading *m, float x, float y, float w, R
         if (on_dl)
             DrawRectangleRounded((Rectangle){dl.x + 3, dl.y + 3, dl.width - 6, dl.height - 6}, 0.3f, 6,
                                  ColorLerp(JD_NORD3, JD_NORD4, 0.18f));
-        jd_icon("download", dl.x + iy, dl.y + iy, is, on_dl ? JD_NORD8 : hover ? JD_NORD4 : JD_MUTED);
+        if (just_saved(m, f)) jd_icon("check", dl.x + iy, dl.y + iy, is, JD_GREEN);
+        else jd_icon("download", dl.x + iy, dl.y + iy, is, on_dl ? JD_NORD8 : hover ? JD_NORD4 : JD_MUTED);
         if (clicked(dl, clip, app)) save_attachment(app, m, f);
         else if (clicked(chip, clip, app)) open_attachment(app, m, f);
         if (hover && !plat_touch()) jd_tooltip(on_dl ? "Save to Downloads" : "Open", on_dl ? dl.x : cx, y + ch + 4);

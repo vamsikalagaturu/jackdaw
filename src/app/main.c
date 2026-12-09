@@ -63,7 +63,7 @@ void app_disconnect(jd_app *app)
 static void handle_events(jd_app *app)
 {
     jd_event ev;
-    int changed = 0;
+    int changed = 0, bodies = 0;
     while (app->sync && jd_sync_poll(app->sync, &ev)) {
         switch (ev.kind) {
         case JD_EV_STATUS:
@@ -91,7 +91,7 @@ static void handle_events(jd_app *app)
             pending_settled(app);
             break;
         case JD_EV_BODY:
-            changed = 1;
+            bodies = 1;
             mail_body_ready(app, ev.id);
             break;
         case JD_EV_SEARCH:
@@ -129,9 +129,19 @@ static void handle_events(jd_app *app)
         }
         jd_event_free(&ev);
     }
+    /* Downloaded bodies change only previews in the list: its rebuild waits until the list is still and comes at
+       most every 1.5 s, as one rebuild per downloaded batch made scrolling stutter and jump */
+    static int bodies_waiting;
+    static float seen_scroll;
+    static double still_since, reloaded_at;
+    double now = GetTime();
+    bodies_waiting |= bodies;
+    if (app->list_scroll != seen_scroll || plat_finger_scrolling()) seen_scroll = app->list_scroll, still_since = now;
+    if (!changed && bodies_waiting && now - still_since > 0.4 && now - reloaded_at > 1.5) changed = 1;
     if (changed) {
         mail_reload(app);
         arm_scheduled(app);
+        bodies_waiting = 0, reloaded_at = now;
     }
 }
 

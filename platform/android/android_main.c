@@ -1207,6 +1207,22 @@ int plat_open_file(const char *path)
     return ok ? 0 : -1;
 }
 
+char *plat_publish_download(const char *path, char **name)
+{
+    *name = NULL;
+    char *r = java("publishDownload", 1, path);
+    char *nl = r ? strchr(r, '\n') : NULL;
+    if (!nl) {
+        free(r);
+        return NULL;
+    }
+    *nl = 0;
+    *name = jd_strdup(r);
+    char *uri = jd_strdup(nl + 1);
+    free(r);
+    return uri;
+}
+
 int plat_print(const char *path, const char *title)
 {
     char *r = java("print", 2, path, title ? title : "");

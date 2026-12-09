@@ -168,9 +168,8 @@ typedef struct {
     int server_searching;
     jd_thread_row *rows;
     int nrows, row;
-    /* on Home, each row's section (HOME_BACK, HOME_FLAGGED, HOME_NEW), else NULL; home_more: the flagged left out */
+    /* on Home, each row's section (HOME_BACK, HOME_FLAGGED, HOME_NEW), else NULL */
     unsigned char *row_group;
-    int home_more;
     float list_scroll;
     float side_scroll; /* the sidebar's folder rows (full and rail) */
     int side_followed; /* the folder the sidebar last scrolled to */
@@ -207,6 +206,9 @@ typedef struct {
 } jd_app;
 
 void notify_user(jd_app *app, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* a file written to Downloads, handed to the system's Downloads (plat_publish_download): the footer's notice and a
+   toast with Open, saying label, or with label NULL "Saved <its name> to Downloads" */
+void notify_saved(jd_app *app, const char *path, const char *label);
 
 typedef enum { MODE_NORMAL, MODE_VISUAL, MODE_INSERT } jd_mode;
 jd_mode current_mode(jd_app *app);

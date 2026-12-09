@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.StyleSpan;
@@ -78,6 +79,34 @@ final class Notifier {
             .setOngoing(true)
             .setShowWhen(false)
             .build();
+    }
+
+    static final String SAVED_CHANNEL = "saved";
+
+    /* a file saved to the shared Downloads; a tap opens it in the app for its type */
+    static void saved(Context ctx, String name, Uri uri, String mime) {
+        NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+        if (nm == null || !nm.areNotificationsEnabled()) return;
+        if (nm.getNotificationChannel(SAVED_CHANNEL) == null) {
+            NotificationChannel ch = new NotificationChannel(SAVED_CHANNEL, "Saved files", NotificationManager.IMPORTANCE_DEFAULT);
+            ch.setDescription("Attachments and messages saved to Downloads");
+            ch.setSound(null, null);
+            nm.createNotificationChannel(ch);
+        }
+        Intent view = new Intent(Intent.ACTION_VIEW)
+                          .setDataAndType(uri, mime)
+                          .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        int id = uri.hashCode();
+        PendingIntent tap = PendingIntent.getActivity(ctx, id, view, PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(ctx, SAVED_CHANNEL)
+                             .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                             .setContentTitle(name)
+                             .setContentText("Saved to Downloads. Tap to open.")
+                             .setCategory(Notification.CATEGORY_STATUS)
+                             .setContentIntent(tap)
+                             .setAutoCancel(true)
+                             .build();
+        nm.notify(id, n);
     }
 
     /* one per message id; false when notifications are turned off. Expanded, the text (the subject) in bold over the
