@@ -499,6 +499,52 @@ static void toast(jd_app *app, float sh)
     DrawRectangleV((Vector2){box.x + 10, box.y + box.height - 3}, (Vector2){(box.width - 20) * (left > 0 ? left : 0), 2}, JD_NORD8);
 }
 
+static struct {
+    char label[300], path[1024];
+    double until;
+} saved;
+
+void notify_saved(jd_app *app, const char *path, const char *label)
+{
+    char *name = NULL, *shared = plat_publish_download(path, &name);
+    const char *slash = strrchr(path, '/');
+    const char *shown = name ? name : slash ? slash + 1 : path;
+    if (shared) notify_user(app, "Saved %s to Downloads", shown);
+    else notify_user(app, "Saved %s", path);
+    if (label) snprintf(saved.label, sizeof saved.label, "%s", label);
+    else snprintf(saved.label, sizeof saved.label, "Saved %s to Downloads", shown);
+    snprintf(saved.path, sizeof saved.path, "%s", shared ? shared : path);
+    saved.until = GetTime() + 4;
+    free(shared), free(name);
+}
+
+/* stacked above the undo toast when that shows too; returns its top, or bottom when it is not shown */
+static float saved_toast(jd_app *app, float bottom)
+{
+    double left = saved.until - GetTime();
+    if (left <= 0) return bottom;
+    jd_ui *ui = &app->ui;
+    float in = left > 3.8 ? (float)(4 - left) / 0.2f : left < 0.25 ? (float)left / 0.25f : 1;
+    float tw = jd_text_width(ui, saved.label, 14, 0), maxw = jd_screen_w() - 24 - 150;
+    if (tw > maxw) tw = maxw;
+    Rectangle box = {(jd_screen_w() - tw - 150) / 2, bottom - 44 + (1 - in) * 12, tw + 150, 44};
+    floating_add(box);
+    DrawRectangleRounded((Rectangle){box.x + 2, box.y + 3, box.width, box.height}, 0.3f, 6, ColorAlpha(BLACK, 0.3f * in));
+    DrawRectangleRounded(box, 0.3f, 6, ColorAlpha(JD_NORD3, in));
+    jd_icon("circle-check", box.x + 14, box.y + 13, 18, ColorAlpha(JD_GREEN, in));
+    jd_text_fit(ui, saved.label, box.x + 42, box.y + 14, tw, 14, ColorAlpha(JD_NORD6, in), 0);
+    Rectangle open = {box.x + tw + 54, box.y + 7, 86, 30};
+    int hover = CheckCollisionPointRec(GetMousePosition(), open);
+    DrawRectangleRounded(open, 0.3f, 6, ColorAlpha(hover && !plat_touch() ? JD_NORD2 : JD_NORD3, in));
+    jd_icon("external-link", open.x + 8, open.y + 7, 16, ColorAlpha(JD_NORD8, in));
+    jd_text(ui, "Open", open.x + 30, open.y + 7, 14, ColorAlpha(JD_NORD8, in), 1);
+    if (hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        if (plat_open_file(saved.path) != 0) notify_user(app, "No application to open %s", saved.label);
+        saved.until = 0;
+    }
+    return box.y - 8;
+}
+
 /* NORMAL, VISUAL or INSERT, as vim's status line shows it */
 jd_mode current_mode(jd_app *app)
 {
@@ -848,8 +894,11 @@ void mail_frame(jd_app *app)
     footer(app, sw, sh);
     jd_tooltip_draw(&app->ui);
     toast(app, sh);
-    /* above the undo toast when that shows too */
-    compose_held_draw(app, app->pending.ids && app->pending.due >= 0 ? sh - BAR_H - 62 - 4 : sh - BAR_H - 10);
+    int undo = app->pending.ids && app->pending.due >= 0;
+    float row = plat_touch() && actions.width > 0 ? 48 : 0;
+    float saved_top = saved_toast(app, undo ? sh - BAR_H - 62 - 8 : sh - BAR_H - 18 - row);
+    /* above the undo and saved toasts when those show too */
+    compose_held_draw(app, saved_top < sh - BAR_H - 18 ? saved_top + 4 : undo ? sh - BAR_H - 62 - 4 : sh - BAR_H - 10);
     menu_draw(app);
     snooze_draw(app);
     accounts_menu_draw(app);

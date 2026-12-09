@@ -120,6 +120,7 @@ typedef struct {
     int dragging;
     int inert; /* set by the caller for a frame: the mouse belongs to something over the editor */
     int drawn_cursor; /* the cursor when last drawn focused, else -1: a move since scrolls it into sight */
+    float drawn_h;    /* the box's height when last drawn: shorter now (a phone's keyboard opened) scrolls it too */
 } jd_editor;
 
 void jd_editor_set(jd_editor *e, const char *s);

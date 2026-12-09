@@ -379,18 +379,20 @@ static void apply_rules(jd_sync *s, int64_t inbox, const int64_t *fresh, int nfr
     jd_prefs_free(&p);
 }
 
-/* the bodies [sync] keeps offline that are not here yet; sel NULL when the folder is not selected */
-static int prefetch(jd_sync *s, int64_t folder, const char *name, const jd_selected *sel)
+/* the bodies [sync] keeps offline that are not here yet, or with home those of the mail Home lists, whatever
+   their folder or age; sel NULL when the folder is not selected */
+static int prefetch(jd_sync *s, int64_t folder, const char *name, const jd_selected *sel, int home)
 {
     if (!s->prefetch_days) return JD_IMAP_OK;
     int64_t since = s->prefetch_days < 0 ? 0 : jd_now() - (int64_t)s->prefetch_days * 86400;
     int n;
-    uint32_t *want = jd_folder_uncached(s->store, folder, since, PREFETCH_MAX_SIZE, &n);
+    uint32_t *want = home ? jd_folder_uncached_home(s->store, folder, PREFETCH_MAX_SIZE, &n)
+                          : jd_folder_uncached(s->store, folder, since, PREFETCH_MAX_SIZE, &n);
     jd_selected now;
     int r = JD_IMAP_OK;
     if (n && !sel && (r = jd_imap_select(s->imap, name, &now)) == JD_IMAP_OK) sel = &now;
     if (n && r == JD_IMAP_OK) {
-        char *what = jd_printf("Downloading mail in %s for offline use", name);
+        char *what = jd_printf(home ? "Downloading the mail on Home in %s" : "Downloading mail in %s for offline use", name);
         r = fetch_bodies(s, folder, sel->uidvalidity, want, n, what);
         free(what);
     }
@@ -546,7 +548,7 @@ static int sync_folder(jd_sync *s, int64_t folder, const char *name)
         jd_folder_state_set(s->store, folder, sel.uidvalidity, sel.uidnext, sel.highestmodseq);
         jd_store_commit(s->store);
     }
-    if (r == JD_IMAP_OK && c.is_inbox) r = prefetch(s, folder, name, &sel);
+    if (r == JD_IMAP_OK && c.is_inbox) r = prefetch(s, folder, name, &sel, 0);
     /* rules run on mail that arrived since the folder was last synced, not on a new account's whole Inbox */
     if (c.nfresh && st.uidvalidity && c.is_inbox) apply_rules(s, folder, c.fresh, c.nfresh);
     if (c.nfresh && s->first_sync_done) {
@@ -589,7 +591,9 @@ static int sync_all(jd_sync *s)
             if (ids[i] && (ids[i] == s->inbox) == (pass == 0)) r = sync_folder(s, ids[i], boxes[i].name);
     /* after every folder's headers, so the first, long download holds none of them back */
     for (int i = 0; s->prefetch_all && i < n && r == JD_IMAP_OK && !quitting(s); i++)
-        if (ids[i] && ids[i] != s->inbox) r = prefetch(s, ids[i], boxes[i].name, NULL);
+        if (ids[i] && ids[i] != s->inbox) r = prefetch(s, ids[i], boxes[i].name, NULL, 0);
+    for (int i = 0; i < n && r == JD_IMAP_OK && !quitting(s); i++)
+        if (ids[i]) r = prefetch(s, ids[i], boxes[i].name, NULL, 1);
     free(ids);
     jd_mailboxes_free(boxes, n);
     return r;

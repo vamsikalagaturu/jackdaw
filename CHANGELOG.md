@@ -4,6 +4,31 @@ What changed in each release, newest first, in the form of [Keep a Changelog 1.1
 `platform/release.sh` publishes a version's section as its GitHub release notes, and stops when the version has
 none: add it with the change. Releases before 0.3.4 have their notes on GitHub.
 
+## [0.3.9] - 2026-12-09
+
+### Added
+
+- Saving an attachment, all of them as a .zip, or a message shows a toast naming the file, with Open, and the
+  attachment's download button turns into a check for a moment.
+- The mail Home shows (new, flagged, snoozed) is downloaded for reading offline in every folder, whatever "Keep mail
+  offline" covers.
+
+### Changed
+
+- Home lists New first, then Coming up. Flagged mail is no longer a section of its own: the Flagged chip shows all of
+  it.
+- On phones, a saved file goes to the phone's Downloads, where Files and other apps find it, and a notification
+  opens it.
+- The sidebar's Calendar button is highlighted while the calendar is open, not all the time; collapsed, its icon is
+  in the accent colour.
+
+### Fixed
+
+- On phones, the keyboard no longer covers what is typed in a new message: the page scrolls to the cursor, and the
+  text keeps at least half of the room left.
+- Typing on a phone's keyboard no longer makes the word being typed flicker.
+- The mail list no longer stutters or jumps while mail downloads in the background.
+
 ## [0.3.8] - 2026-12-02
 
 ### Added

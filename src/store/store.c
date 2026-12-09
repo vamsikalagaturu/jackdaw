@@ -428,6 +428,27 @@ uint32_t *jd_folder_uncached(jd_store *s, int64_t folder, int64_t since, int64_t
     return uid_list(st, n);
 }
 
+static char *new_mail_folders(jd_store *s);
+
+uint32_t *jd_folder_uncached_home(jd_store *s, int64_t folder, int64_t max_size, int *n)
+{
+    char *in = new_mail_folders(s);
+    char *sql = jd_printf("SELECT uid FROM messages WHERE folder_id = ?1 AND body_cached = 0 AND size <= ?2 AND ("
+                          " (flags & %d = 0 AND ?1 IN (%s))"
+                          " OR (flags & %d <> 0 AND ?1 NOT IN (SELECT id FROM folders WHERE"
+                          " coalesce(special_use, '') IN ('Junk', 'Trash', 'All', 'Flagged')))"
+                          " OR ?1 = ?3) ORDER BY uid DESC",
+                          JD_SEEN, in, JD_FLAGGED);
+    sqlite3_stmt *st = prep(s, sql);
+    free(sql), free(in);
+    if (st) {
+        sqlite3_bind_int64(st, 1, folder);
+        sqlite3_bind_int64(st, 2, max_size);
+        sqlite3_bind_int64(st, 3, jd_store_snoozed_folder(s, NULL));
+    }
+    return uid_list(st, n);
+}
+
 int64_t jd_message_id(jd_store *s, int64_t folder, uint32_t uid)
 {
     sqlite3_stmt *st = prep(s, "SELECT id FROM messages WHERE folder_id = ? AND uid = ?");
@@ -722,8 +743,6 @@ char *jd_body_path(const char *account_dir, int64_t folder, uint32_t uidvalidity
 {
     return jd_printf("%s/bodies/%lld/%u-%u.eml", account_dir, (long long)folder, uidvalidity, uid);
 }
-
-static char *new_mail_folders(jd_store *s);
 
 jd_folder_row *jd_store_folders(jd_store *s, int *n)
 {

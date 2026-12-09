@@ -37,6 +37,7 @@ struct jd_compose {
     int nrelated;
     jd_html *quote_doc;
     float quote_w, quote_h, quote_scroll;
+    float page_scroll, page_h; /* the whole page, scrolled when a phone's keyboard leaves the body too little room */
     jd_part *parts;
     int nparts;
     jd_contact *sugg;
@@ -1349,7 +1350,12 @@ void compose_draw(jd_app *app, struct jd_compose *c, Rectangle r)
 
     const int narrow = r.width < 560;
     float margin = narrow ? 12 : 28;
-    float x = r.x + margin, w = r.width - 2 * margin, y = r.y + (narrow ? 12 : 18);
+    if (c->page_scroll > c->page_h - r.height) c->page_scroll = c->page_h - r.height;
+    if (c->page_scroll < 0) c->page_scroll = 0;
+    float top = r.y - c->page_scroll;
+    float x = r.x + margin, w = r.width - 2 * margin, y = top + (narrow ? 12 : 18);
+    jd_scissor(r.x, r.y, r.width, r.height);
+    jd_follow_begin();
     if (w > 980) {
         x += (w - 980) / 2;
         w = 980;
@@ -1381,12 +1387,14 @@ void compose_draw(jd_app *app, struct jd_compose *c, Rectangle r)
         y += 42;
     }
     if (app->prefs.markdown) y = format_bar(app, c, x, y + 2, w);
-    float bottom = r.y + r.height - (narrow ? 56 : 58);
+    float bottom = top + r.height - (narrow ? 56 : 58);
     if (!plat_touch()) bottom -= 22;
     if (c->nparts) bottom -= 36;
     if (c->error[0]) bottom -= 24;
     if (c->send_at) bottom -= 40;
     if (c->quote_html && narrow) bottom -= 44;
+    /* short of half the view (the keyboard up, Cc and Bcc open), the page grows and scrolls instead */
+    if (bottom - y - 4 < r.height * 0.5f) bottom = y + 4 + r.height * 0.5f;
     Rectangle body = {x, y + 4, w, bottom - y - 4};
     if (c->html_quote) {
         /* the original below what is written, read-only, on the mail page, as the HTML part quotes it */
@@ -1467,6 +1475,12 @@ void compose_draw(jd_app *app, struct jd_compose *c, Rectangle r)
         }
         y += 40;
     }
+    if (c->quote_html && narrow) {
+        /* the row has no room left: the toggle has its own above it */
+        if (jd_icon_button(ui, "text-quote", c->html_quote ? "Quote: HTML" : "Quote: text", (Rectangle){x, y, 150, 36}, 0))
+            quote_toggle(c);
+        y += 44;
+    }
     Rectangle bsend = narrow ? (Rectangle){x, y, w - 4 * (48 + 8), 40} : (Rectangle){x, y, 130, 36};
     Rectangle blater = narrow ? (Rectangle){x + w - 216, y, 48, 40} : (Rectangle){x + 140, y, 118, 36};
     Rectangle battach = narrow ? (Rectangle){x + w - 160, y, 48, 40} : (Rectangle){x + 268, y, 110, 36};
@@ -1479,15 +1493,15 @@ void compose_draw(jd_app *app, struct jd_compose *c, Rectangle r)
     if (jd_icon_button(ui, "file-pen", narrow ? NULL : "Save draft", bdraft, 0)) save_draft(app, c);
     if (jd_icon_button(ui, "trash-2", narrow ? NULL : "Discard", bdiscard, 0) && !c->sending)
         dialog_open(app, DLG_CONFIRM, ACT_DISCARD, "Discard this message? Its saved draft goes too.", NULL);
-    if (c->quote_html) {
-        /* narrow, the row has no room left: the toggle sits above it */
-        Rectangle bq = narrow ? (Rectangle){x, y - 44, 150, 36} : (Rectangle){x + 534, y, 150, 36};
-        if (jd_icon_button(ui, "text-quote", c->html_quote ? "Quote: HTML" : "Quote: text", bq, 0))
-            quote_toggle(c);
-    }
+    if (c->quote_html && !narrow &&
+        jd_icon_button(ui, "text-quote", c->html_quote ? "Quote: HTML" : "Quote: text", (Rectangle){x + 534, y, 150, 36}, 0))
+        quote_toggle(c);
     if (!plat_touch())
         jd_text_fit(ui, "Ctrl+Enter sends · Ctrl+S saves · Ctrl+Shift+Q quote as HTML or text · Ctrl+W closes",
                     x, y + (narrow ? 40 : 36) + 8, w, 13, JD_MUTED, 0);
+    c->page_h = y + (narrow ? 48 : 50) + (plat_touch() ? 0 : 22) - top;
+    /* typing, the page brings the whole box and the buttons under it into sight, not only the cursor's line */
+    if (c->focus == C_BODY) jd_follow_field(&c->body, (Rectangle){x, body.y, w, top + c->page_h - body.y});
 
     if (show_sugg && c->nsugg && c->focus <= C_BCC) {
         Rectangle box = sugg_box;
@@ -1507,6 +1521,13 @@ void compose_draw(jd_app *app, struct jd_compose *c, Rectangle r)
             }
         }
     }
+    jd_scissor_end();
+    Rectangle texts = {x, body.y, w, bottom - body.y};
+    Vector2 m = GetMousePosition();
+    if (c->page_h > r.height && CheckCollisionPointRec(m, r) && !CheckCollisionPointRec(m, texts) && !app->dialog.kind &&
+        !c->menu.open && !c->later.open)
+        c->page_scroll -= jd_wheel_y(40);
+    jd_follow_end(&c->page_scroll, r);
     body_menu(app, c);
     later_menu(app, c);
     if (later_asked.c == c && later_asked.waited++) {

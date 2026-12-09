@@ -122,6 +122,13 @@ int plat_open_file(const char *path)
     return r < 0 ? -1 : 0;
 }
 
+char *plat_publish_download(const char *path, char **name)
+{
+    (void)path;
+    *name = NULL;
+    return NULL;
+}
+
 /* Print without a PreparePrint token: the portal shows its print dialog itself.
    https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Print.html */
 int plat_print(const char *path, const char *title)

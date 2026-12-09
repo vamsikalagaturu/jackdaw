@@ -694,12 +694,13 @@ int jd_editor_draw(jd_ui *ui, jd_editor *e, Rectangle r, int focused)
     }
     int cl = line_of(e, e->cursor);
     float cy = (float)cl * ED_LINE;
-    /* only once the cursor moved or the focus came, so the wheel can scroll away from it */
-    if (focused && e->cursor != e->drawn_cursor) {
+    /* only once the cursor moved, the focus came or the box got shorter, so the wheel can scroll away from it */
+    if (focused && (e->cursor != e->drawn_cursor || r.height < e->drawn_h - 1)) {
         if (cy < e->scroll) e->scroll = cy;
         if (cy + ED_LINE > e->scroll + r.height - 2 * pad) e->scroll = cy + ED_LINE - (r.height - 2 * pad);
     }
     e->drawn_cursor = focused ? e->cursor : -1;
+    e->drawn_h = r.height;
     if (focused) jd_follow_field(e, (Rectangle){r.x, r.y + pad + cy - e->scroll, r.width, ED_LINE});
     int hover = CheckCollisionPointRec(GetMousePosition(), r);
     if (hover) {

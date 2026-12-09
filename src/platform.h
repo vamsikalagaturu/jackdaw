@@ -80,8 +80,12 @@ int plat_share_text(const char *text);
    per line, NULL when there are none; free() it. plat_text_action runs the i-th line's on text. */
 char *plat_text_actions(void);
 int plat_text_action(int i, const char *text);
-/* the system's handler for a local file (by its type) */
+/* the system's handler for a local file (by its type), or on Android a content:// URI plat_publish_download gave */
 int plat_open_file(const char *path);
+/* a file just written to Downloads, where the system keeps downloads: Android moves it from the app's own storage
+   into the shared Downloads and notifies it, returning what to open it by and setting *name to the name it got
+   there (both to free); NULL elsewhere or on failure, the file staying where it is */
+char *plat_publish_download(const char *path, char **name);
 /* the system's print dialog for a PDF file; -1 when there is none */
 int plat_print(const char *path, const char *title);
 char **plat_picked_files(int *n);
