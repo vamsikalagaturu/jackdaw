@@ -25,25 +25,6 @@ static const char blur_fs[] =
     "  OUT = c * colDiffuse * fragColor;\n"
     "}\n";
 
-/* the message turning into paper: its picture fades to matte paper with a faint grain and fibres, the text left
-   showing through as ink would; the vertex colour carries the facet's shade */
-static const char paper_fs[] =
-    "IN vec2 fragTexCoord;\nIN vec4 fragColor;\nuniform sampler2D texture0;\nuniform vec4 colDiffuse;\n"
-    "uniform float paper;\nuniform vec4 paperColor;\n"
-    "void main() {\n"
-    "  vec4 t = TEX(texture0, fragTexCoord);\n"
-    "  vec2 cell = mod(floor(gl_FragCoord.xy), 61.0);\n"
-    "  float grain = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);\n"
-    "  float fibre = fract(sin(dot(floor(fragTexCoord * vec2(90.0, 23.0)), vec2(39.3468, 11.135))) * 24634.6345);\n"
-    "  vec3 sheet = paperColor.rgb * (0.965 + 0.025 * grain + 0.015 * fibre);\n"
-    /* ink is whatever differs from the page's own colour, taken at its corner: in a dark or a light theme */
-    "  vec3 bg = TEX(texture0, vec2(0.004, 0.004)).rgb;\n"
-    "  float ink = clamp(length(t.rgb - bg) * 2.2, 0.0, 1.0);\n"
-    "  vec3 inked = sheet * (1.0 - 0.3 * ink);\n"
-    "  vec3 c = mix(t.rgb, inked, paper);\n"
-    "  OUT = vec4(c, t.a) * colDiffuse * fragColor;\n"
-    "}\n";
-
 /* Burning paper, outward from a point. front() is where the fire stands at a point of the row (row texture
    coordinates): the distance from the ignition roughened by value noise, negative where it has passed.
    Hash without sine (D. Hoskins, "Hash without Sine", 2014): stable at mediump, as a phone's GPU gives. */
@@ -79,6 +60,25 @@ static const char paper_fs[] =
     "  }\n"                                                                                                          \
     "  return v;\n"                                                                                                  \
     "}\n"
+
+/* the message turning into paper: its picture fades to matte paper with a faint grain and fibres, the text left
+   showing through as ink would; the vertex colour carries the facet's shade. No sine hash: at a phone's mediump
+   it overflows to infinity, and the NaN it leaves drops the whole sheet. */
+static const char paper_fs[] =
+    "IN vec2 fragTexCoord;\nIN vec4 fragColor;\nuniform sampler2D texture0;\nuniform vec4 colDiffuse;\n"
+    "uniform float paper;\nuniform vec4 paperColor;\n" NOISE_COMMON
+    "void main() {\n"
+    "  vec4 t = TEX(texture0, fragTexCoord);\n"
+    "  float grain = hash(mod(floor(gl_FragCoord.xy), 61.0));\n"
+    "  float fibre = hash(floor(fragTexCoord * vec2(90.0, 23.0)) + 101.0);\n"
+    "  vec3 sheet = paperColor.rgb * (0.965 + 0.025 * grain + 0.015 * fibre);\n"
+    /* ink is whatever differs from the page's own colour, taken at its corner: in a dark or a light theme */
+    "  vec3 bg = TEX(texture0, vec2(0.004, 0.004)).rgb;\n"
+    "  float ink = clamp(length(t.rgb - bg) * 2.2, 0.0, 1.0);\n"
+    "  vec3 inked = sheet * (1.0 - 0.3 * ink);\n"
+    "  vec3 c = mix(t.rgb, inked, paper);\n"
+    "  OUT = vec4(c, t.a) * colDiffuse * fragColor;\n"
+    "}\n";
 
 /* Inbox zero's sky: soft clouds of the panel colour drifting slowly over the background, fading out at the top
    and bottom so they sit in the page rather than on it */

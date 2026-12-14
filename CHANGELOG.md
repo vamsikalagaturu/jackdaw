@@ -4,6 +4,12 @@ What changed in each release, newest first, in the form of [Keep a Changelog 1.1
 `platform/release.sh` publishes a version's section as its GitHub release notes, and stops when the version has
 none: add it with the change. Releases before 0.3.4 have their notes on GitHub.
 
+## [0.3.10] - 2026-12-14
+
+### Fixed
+
+- On phones, a sent message's paper plane no longer turns see-through, showing only its outline.
+
 ## [0.3.9] - 2026-12-09
 
 ### Added
